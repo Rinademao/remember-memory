@@ -27,8 +27,10 @@ $ProjectDir = (Resolve-Path $ProjectDir).Path
 
 $scriptsDir = Join-Path $ProjectDir '.claude\scripts'
 $skillDir   = Join-Path $ProjectDir '.claude\skills\remember'
+$distillDir = Join-Path $ProjectDir '.claude\skills\distill'
 $memoryDir  = Join-Path $ProjectDir '.claude\memory\chatlog'
-New-Item -ItemType Directory -Force -Path $scriptsDir, $skillDir, $memoryDir | Out-Null
+$atomsDir   = Join-Path $ProjectDir '.claude\memory\atoms'
+New-Item -ItemType Directory -Force -Path $scriptsDir, $skillDir, $distillDir, $memoryDir, $atomsDir | Out-Null
 
 Write-Host "正在安装 remember 到 $ProjectDir"
 
@@ -43,13 +45,23 @@ foreach ($f in (Get-ChildItem $hooksSrc -Filter *.ps1)) {
     }
 }
 
-# 2. Skill definition
+# 2. Skills (remember + distill)
 $skillDest = Join-Path $skillDir 'SKILL.md'
 if ((Test-Path $skillDest) -and -not $Force) {
-    Write-Host "  跳过已存在 skill: SKILL.md（加 -Force 覆盖）"
+    Write-Host "  跳过已存在 skill: remember/SKILL.md（加 -Force 覆盖）"
 } else {
     Copy-Item $skillSrc $skillDest -Force
-    Write-Host "  已复制 skill: SKILL.md"
+    Write-Host "  已复制 skill: remember/SKILL.md"
+}
+$distillSrc = Join-Path (Join-Path $tplRoot 'skills') (Join-Path 'distill' 'SKILL.md')
+if (Test-Path $distillSrc) {
+    $distillDest = Join-Path $distillDir 'SKILL.md'
+    if ((Test-Path $distillDest) -and -not $Force) {
+        Write-Host "  跳过已存在 skill: distill/SKILL.md（加 -Force 覆盖）"
+    } else {
+        Copy-Item $distillSrc $distillDest -Force
+        Write-Host "  已复制 skill: distill/SKILL.md"
+    }
 }
 
 # 3. Config file
@@ -57,7 +69,15 @@ $cfgFile = Join-Path $scriptsDir 'remember.config.json'
 if ((Test-Path $cfgFile) -and -not $Force) {
     Write-Host "  保留现有配置: remember.config.json"
 } else {
-    $cfg = @{ personaName = $PersonaName; marker = $Marker; chatlogRoot = $null } | ConvertTo-Json
+    $cfg = @{
+        personaName = $PersonaName
+        marker = $Marker
+        chatlogRoot = $null
+        atomsFile = $null
+        distillMetaFile = $null
+        distillKBThreshold = 80
+        distillCountThreshold = 12
+    } | ConvertTo-Json
     [System.IO.File]::WriteAllText($cfgFile, $cfg, (New-Object System.Text.UTF8Encoding($false)))
     Write-Host "  已写入配置: remember.config.json"
 }
@@ -111,4 +131,5 @@ if ($ApplySettings) {
 
 Write-Host ""
 Write-Host "完成。请在 $ProjectDir 重启 Claude Code 生效。"
-Write-Host "随时可运行 .claude\scripts\check-memory.ps1 体检。"
+Write-Host "体检：check-memory.ps1 / check-atoms.ps1"
+Write-Host "蒸馏：说「收记忆」或等 SessionStart 自动催蒸（需 L1 atoms）"

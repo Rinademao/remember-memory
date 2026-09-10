@@ -81,20 +81,35 @@ function main() {
 
   const scriptsDir = path.join(proj, ".claude", "scripts");
   const skillDir = path.join(proj, ".claude", "skills", "remember");
+  const distillDir = path.join(proj, ".claude", "skills", "distill");
   const memoryDir = path.join(proj, ".claude", "memory", "chatlog");
+  const atomsDir = path.join(proj, ".claude", "memory", "atoms");
   fs.mkdirSync(scriptsDir, { recursive: true });
   fs.mkdirSync(skillDir, { recursive: true });
+  fs.mkdirSync(distillDir, { recursive: true });
   fs.mkdirSync(memoryDir, { recursive: true });
+  fs.mkdirSync(atomsDir, { recursive: true });
 
   console.log(`正在安装 remember-memory 到 ${proj}`);
   copyDir(hooksSrc, scriptsDir, args.force);
 
   const skillDest = path.join(skillDir, "SKILL.md");
   if (fs.existsSync(skillDest) && !args.force) {
-    console.log("  跳过已存在: SKILL.md（加 -f 覆盖）");
+    console.log("  跳过已存在: remember/SKILL.md（加 -f 覆盖）");
   } else {
     fs.copyFileSync(skillSrc, skillDest);
-    console.log("  已复制: SKILL.md");
+    console.log("  已复制: remember/SKILL.md");
+  }
+
+  const distillSrc = path.join(pkgRoot, "skills", "distill", "SKILL.md");
+  if (fs.existsSync(distillSrc)) {
+    const distillDest = path.join(distillDir, "SKILL.md");
+    if (fs.existsSync(distillDest) && !args.force) {
+      console.log("  跳过已存在: distill/SKILL.md（加 -f 覆盖）");
+    } else {
+      fs.copyFileSync(distillSrc, distillDest);
+      console.log("  已复制: distill/SKILL.md");
+    }
   }
 
   const cfgFile = path.join(scriptsDir, "remember.config.json");
@@ -105,6 +120,10 @@ function main() {
       personaName: args.persona,
       marker: args.marker,
       chatlogRoot: null,
+      atomsFile: null,
+      distillMetaFile: null,
+      distillKBThreshold: 80,
+      distillCountThreshold: 12,
     });
     console.log("  已写入配置: remember.config.json");
   }
@@ -161,7 +180,8 @@ function main() {
 
   console.log("");
   console.log("完成。重启该项目的 Claude Code 即可生效。");
-  console.log("体检：运行 .claude\\scripts\\check-memory.ps1");
+  console.log("体检：check-memory.ps1 / check-atoms.ps1");
+  console.log("蒸馏：说「收记忆」或等 SessionStart 自动催蒸（需 L1 atoms）");
 }
 
 main();

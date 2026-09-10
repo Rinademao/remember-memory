@@ -1,4 +1,4 @@
-﻿# remember-common.ps1 — shared helpers for the remember memory system hooks. (v2)
+﻿# remember-common.ps1 — shared helpers for the remember memory system hooks. (v2.1)
 # v2 core invariant: every transcript message is archived at most once.
 #   - _state.json keeps a per-transcript watermark (last archived msg uuid).
 #   - Get-NewMessages filters out everything <= watermark, so a rebuilt
@@ -10,17 +10,35 @@ $ErrorActionPreference = 'Stop'
 
 # --- Configuration -------------------------------------------------------
 # remember.config.json sits next to this script. Fields:
-#   personaName   assistant label written into archives (default "Assistant")
-#   marker        prefix printed by load-last-chat so the model recognizes the
-#                 injected memory block (default "不忘")
-#   chatlogRoot   absolute path override for the chatlog directory; when unset,
-#                 it is derived from this script's location
-# Environment variables REMEMBER_PERSONA / REMEMBER_MARKER /
-# REMEMBER_CHATLOG_ROOT override the config file.
-$Script:Config = @{ personaName = 'Assistant'; marker = '【不忘】'; chatlogRoot = $null }
+#   personaName            assistant label written into archives (default "Assistant")
+#   marker                 prefix printed by load-last-chat (default "【不忘】")
+#   chatlogRoot            absolute path override for the chatlog directory
+#   atomsFile              L1 atoms.md path (default: <memory>/atoms/atoms.md)
+#   distillMetaFile        distill cursor meta (default: <memory>/atoms/distill-meta.md)
+#   distillKBThreshold     backlog KB that triggers a distill reminder (default 80)
+#   distillCountThreshold  backlog file count that triggers a reminder (default 12)
+# Environment variables REMEMBER_PERSONA / REMEMBER_MARKER / REMEMBER_CHATLOG_ROOT /
+# REMEMBER_ATOMS_FILE / REMEMBER_DISTILL_META override the config file.
+$Script:Config = @{
+    personaName = 'Assistant'
+    marker = '【不忘】'
+    chatlogRoot = $null
+    atomsFile = $null
+    distillMetaFile = $null
+    distillKBThreshold = 80
+    distillCountThreshold = 12
+}
 
 function Get-Config {
-    $cfg = @{ personaName = 'Assistant'; marker = '【不忘】'; chatlogRoot = $null }
+    $cfg = @{
+        personaName = 'Assistant'
+        marker = '【不忘】'
+        chatlogRoot = $null
+        atomsFile = $null
+        distillMetaFile = $null
+        distillKBThreshold = 80
+        distillCountThreshold = 12
+    }
     $cfgPath = Join-Path $PSScriptRoot 'remember.config.json'
     if (Test-Path $cfgPath) {
         try {
@@ -28,11 +46,17 @@ function Get-Config {
             if ($j.personaName) { $cfg.personaName = [string]$j.personaName }
             if ($j.marker) { $cfg.marker = [string]$j.marker }
             if ($j.chatlogRoot) { $cfg.chatlogRoot = [string]$j.chatlogRoot }
+            if ($j.atomsFile) { $cfg.atomsFile = [string]$j.atomsFile }
+            if ($j.distillMetaFile) { $cfg.distillMetaFile = [string]$j.distillMetaFile }
+            if ($null -ne $j.distillKBThreshold) { $cfg.distillKBThreshold = [int]$j.distillKBThreshold }
+            if ($null -ne $j.distillCountThreshold) { $cfg.distillCountThreshold = [int]$j.distillCountThreshold }
         } catch {}
     }
     if ($env:REMEMBER_PERSONA) { $cfg.personaName = $env:REMEMBER_PERSONA }
     if ($env:REMEMBER_MARKER) { $cfg.marker = $env:REMEMBER_MARKER }
     if ($env:REMEMBER_CHATLOG_ROOT) { $cfg.chatlogRoot = $env:REMEMBER_CHATLOG_ROOT }
+    if ($env:REMEMBER_ATOMS_FILE) { $cfg.atomsFile = $env:REMEMBER_ATOMS_FILE }
+    if ($env:REMEMBER_DISTILL_META) { $cfg.distillMetaFile = $env:REMEMBER_DISTILL_META }
     return $cfg
 }
 $Script:Config = Get-Config
@@ -71,6 +95,19 @@ if ($Script:Config.chatlogRoot) {
 $Script:PendingFile = Join-Path $Script:ChatlogRoot '_pending.md'
 $Script:StateFile   = Join-Path $Script:ChatlogRoot '_state.json'
 
+# L1 atoms (optional). Layout: <memory>/chatlog + <memory>/atoms/atoms.md
+$Script:MemoryRoot = Split-Path $Script:ChatlogRoot -Parent
+if ($Script:Config.atomsFile) {
+    $Script:AtomsFile = $Script:Config.atomsFile
+} else {
+    $Script:AtomsFile = Join-Path (Join-Path $Script:MemoryRoot 'atoms') 'atoms.md'
+}
+if ($Script:Config.distillMetaFile) {
+    $Script:DistillMetaFile = $Script:Config.distillMetaFile
+} else {
+    $Script:DistillMetaFile = Join-Path (Join-Path $Script:MemoryRoot 'atoms') 'distill-meta.md'
+}
+
 # Claude Code stores transcripts under <CLAUDE_CONFIG_DIR>\projects\<project>\
 function Get-ProjectsRoot {
     if ($env:CLAUDE_CONFIG_DIR -and (Test-Path (Join-Path $env:CLAUDE_CONFIG_DIR 'projects'))) {
@@ -79,7 +116,7 @@ function Get-ProjectsRoot {
     return (Join-Path $HOME '.claude\projects')
 }
 
-# Map the hook's working directory to a Claude Code project dir name (D:\Demo -> D--Demo).
+# Map the hook's working directory to a Claude Code project dir name (e.g. C:\MyApp -> C--MyApp).
 function Get-ProjectScope {
     $cwd = $null
     if ($Script:HookData -and $Script:HookData.cwd) { $cwd = $Script:HookData.cwd }
