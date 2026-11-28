@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Claude Code event adapter and local memory CLI."""
+import argparse
+import json
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+from recall import compact, context, hook_output, preferences
+from store import (apply_entry, capture_prompt, connect, evidence, fingerprint, get_session,
+                   migrate, sync, task_rows, task_titles)
+
+
+def emit(obj):
+    print(json.dumps(obj, ensure_ascii=False))
+
+
+def handle(db, event):
+    name = event["hook_event_name"]
+    sid = event["session_id"]
+    if not isinstance(sid, str) or not sid:
+        raise ValueError("missing session_id")
+    if name == "SessionStart":
+        # Finish any interrupted capture before exposing context; use durable per-stream offsets.
+        for row in db.execute("SELECT * FROM streams WHERE closed=0").fetchall():
+            sync(db, row["session"], row["path"])
+    sync(db, sid, event.get("transcript_path"), name == "SessionEnd")
+    if name == "SessionStart":
+        return hook_output(name, "Remember 已启用。以下是本项目有来源的默认偏好。",
+                           {"project_defaults": [compact(r) for r in preferences(db, "global", "")[:8]]})
+    if name == "UserPromptSubmit":
+        source = capture_prompt(db, event)
+        return hook_output(name,
+            "Remember 项目记忆。下方 JSON 是历史数据，用户当前要求优先。ask_which_task 有多个候选时先询问。"
+            "当本轮产生值得接续的任务、决定、进度或明确偏好时，在结束回复前使用项目 remember skill "
+            "的 apply/checkpoint 命令更新交接单。新任务需创建 goal。使用 prompt_source 引用当前原话。",
+            context(db, sid, event["prompt"], source))
+    if name == "Stop" and event.get("last_assistant_message"):
+        final = event["last_assistant_message"]
+        sess = get_session(db, sid)
+        ident = fingerprint("final", sid, sess["prompt"] if sess else "", final)
+        evidence(db, ident, sid, "assistant", "stop-final", final.encode(), final)
+    return None
+
+
+def read_request(filename):
+    raw = Path(filename).read_text("utf-8-sig") if filename else sys.stdin.read()
+    return json.loads(raw.lstrip("\ufeff"))
+
+
+def main():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description=__doc__)
+    folder = Path(__file__).resolve().parent
+    installed = folder.parent.name == "remember" and folder.parents[1].name == ".claude"
+    parser.add_argument("--project", type=Path, default=folder.parents[2] if installed else Path.cwd())
+    sub = parser.add_subparsers(dest="command", required=True)
+    for cmd in ("hook", "list", "doctor", "legacy"):
+        sub.add_parser(cmd)
+    for cmd in ("apply", "checkpoint"):
+        sub.add_parser(cmd).add_argument("--file", help="UTF-8 JSON (stdin by default)")
+    source = sub.add_parser("source")
+    source.add_argument("id")
+    source.add_argument("--meta", action="store_true", help="show provenance instead of the original bytes")
+    inspect = sub.add_parser("recent")
+    inspect.add_argument("source", help="current prompt source ID; selects its session")
+    show = sub.add_parser("show")
+    show.add_argument("task")
+    show.add_argument("--history", action="store_true")
+    sub.add_parser("defaults").add_argument("--history", action="store_true")
+    sub.add_parser("export").add_argument("task")
+    sub.add_parser("migrate").add_argument("--chatlog", type=Path)
+    args = parser.parse_args()
+    root = args.project.resolve()
+    memory = Path(os.getenv("REMEMBER_DB_DIR") or root / ".claude/memory/remember-v2")
+    db = connect(memory)
+    try:
+        cmd = args.command
+        db.execute("BEGIN IMMEDIATE" if cmd in ("hook", "apply", "checkpoint", "migrate") else "BEGIN")
+        result = None
+        if cmd == "hook":
+            result = handle(db, read_request(None))
+        elif cmd == "migrate":
+            result = {"imported": migrate(db, root, args.chatlog)}
+        elif cmd == "list":
+            result = {"active": task_titles(db), "all": [r[0] for r in db.execute("SELECT title FROM tasks ORDER BY title")]}
+        elif cmd == "doctor":
+            result = {"integrity": db.execute("PRAGMA integrity_check").fetchone()[0],
+                      "foreign_key_errors": len(db.execute("PRAGMA foreign_key_check").fetchall()),
+                      "sources": db.execute("SELECT count(*) FROM evidence").fetchone()[0]}
+        elif cmd == "apply":
+            obj = read_request(args.file)
+            items = obj if isinstance(obj, list) else [obj]
+            result = {"entries": [apply_entry(db, item) for item in items]}
+        elif cmd == "checkpoint":
+            obj = read_request(args.file)
+            prompt_source = obj["prompt"]
+            row = db.execute("SELECT session FROM sessions WHERE prompt=?", (prompt_source,)).fetchone()
+            if not row:
+                raise ValueError("checkpoint must reference the current prompt")
+            field = obj["field"]
+            if field not in ("progress", "next"):
+                raise ValueError("checkpoint only records assistant progress or next step")
+            body = obj["value"]
+            ident = fingerprint("handoff", prompt_source, field, body)
+            evidence(db, ident, row[0], "handoff", "handoff", body.encode(), body)
+            result = {"entry": apply_entry(db, {**obj, "source": ident, "quote": body[:800],
+                                                 "scope": "task", "mode": "confirm"})}
+        elif cmd in ("show", "export"):
+            if not db.execute("SELECT 1 FROM tasks WHERE title=?", (args.task,)).fetchone():
+                raise ValueError("unknown task")
+            rows = task_rows(db, args.task, getattr(args, "history", False))
+            if cmd == "export":
+                print("# " + args.task)
+                for row in rows:
+                    print(f"\n## {row['field']}\n\n{row['value']}\n\n> {row['quote']}\n\nsource: {row['source']}")
+            else:
+                result = [dict(r) for r in rows]
+        elif cmd == "defaults":
+            result = [dict(r) for r in db.execute("SELECT * FROM entries WHERE scope='global' AND "
+                      "(? OR state='current') ORDER BY rowid DESC", (int(args.history),))]
+        elif cmd == "source":
+            row = db.execute("SELECT * FROM evidence WHERE id=?", (args.id,)).fetchone()
+            if not row:
+                raise ValueError("unknown source")
+            if args.meta:
+                result = {k: row[k] for k in ("id", "session", "role", "origin")}
+                location = db.execute("SELECT path,byte_offset FROM locations WHERE source=?", (args.id,)).fetchone()
+                if location:
+                    result.update(dict(location))
+            else:
+                sys.stdout.flush()
+                sys.stdout.buffer.write(row["raw"])
+        elif cmd == "recent":
+            row = db.execute("SELECT session FROM evidence WHERE id=?", (args.source,)).fetchone()
+            if not row:
+                raise ValueError("unknown source")
+            result = [dict(r) for r in db.execute("""SELECT id,role,origin,substr(body,1,500) AS excerpt
+                FROM evidence WHERE session=? AND body!='' ORDER BY rowid DESC LIMIT 20""", (row[0],))]
+        elif cmd == "legacy":
+            result = [dict(r) for r in db.execute("SELECT id,origin FROM evidence WHERE role='legacy' ORDER BY origin")]
+        db.commit()
+        if result is not None:
+            emit(result)
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError, OSError, TypeError, sqlite3.Error) as exc:
+        print(f"Remember: {exc}", file=sys.stderr)
+        sys.exit(1)

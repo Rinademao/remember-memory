@@ -1,9 +1,0 @@
-{
-  "personaName": "Assistant",
-  "marker": "【不忘】",
-  "chatlogRoot": null,
-  "atomsFile": null,
-  "distillMetaFile": null,
-  "distillKBThreshold": 80,
-  "distillCountThreshold": 12
-}

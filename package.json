@@ -1,34 +1,11 @@
 {
   "name": "remember-memory",
-  "version": "1.1.0",
-  "description": "Lossless persistent memory for Claude Code — L0 archive + L1 atoms, watermark + content-hash dedup, auto distill reminders. / Claude Code 跨会话持久记忆系统（含 L1 原子层）。",
+  "version": "2.0.0",
+  "description": "Source-backed task handoffs and scoped memory for Claude Code",
   "license": "MIT",
-  "bin": {
-    "remember-memory": "bin/install.js"
-  },
-  "files": [
-    "bin",
-    "hooks",
-    "skills",
-    "SKILL.md",
-    "remember.config.example.json",
-    "settings.example.json",
-    "README.md",
-    "LICENSE"
-  ],
-  "engines": {
-    "node": ">=18"
-  },
-  "keywords": [
-    "claude-code",
-    "memory",
-    "hooks",
-    "powershell",
-    "persistent-memory",
-    "claude"
-  ],
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/Rinademao/remember-memory.git"
-  }
+  "bin": {"remember-memory": "bin/install.js"},
+  "files": ["bin", "install.py", "install.ps1", "runtime/*.py", "skills", "SKILL.md", "README.md", "LICENSE"],
+  "engines": {"node": ">=18"},
+  "keywords": ["claude-code", "memory", "sqlite", "task-handoff"],
+  "repository": {"type": "git", "url": "git+https://github.com/Rinademao/remember-memory.git"}
 }

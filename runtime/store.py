@@ -1,0 +1,207 @@
+"""SQLite journal, provenance and versioned task memory. All writes run in caller transactions."""
+import hashlib
+import json
+import os
+import sqlite3
+from pathlib import Path
+
+
+def fingerprint(*parts):
+    h = hashlib.sha256()
+    for part in parts:
+        data = part if isinstance(part, bytes) else str(part).encode()
+        h.update(len(data).to_bytes(8, "big") + data)
+    return h.hexdigest()[:32]
+
+
+def connect(root):
+    root.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(root / "memory.sqlite3", timeout=15)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA foreign_keys=ON")
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS evidence(
+      id TEXT PRIMARY KEY, session TEXT NOT NULL, role TEXT NOT NULL,
+      origin TEXT NOT NULL, raw BLOB NOT NULL, body TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS streams(
+      session TEXT NOT NULL, path TEXT NOT NULL, pos INTEGER NOT NULL,
+      anchor TEXT NOT NULL, closed INTEGER NOT NULL, PRIMARY KEY(session,path));
+    CREATE TABLE IF NOT EXISTS locations(
+      source TEXT PRIMARY KEY REFERENCES evidence(id), path TEXT NOT NULL, byte_offset INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS sessions(session TEXT PRIMARY KEY, prompt TEXT, task TEXT);
+    CREATE TABLE IF NOT EXISTS tasks(title TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS entries(
+      id TEXT PRIMARY KEY, scope TEXT NOT NULL, owner TEXT NOT NULL, field TEXT NOT NULL,
+      value TEXT NOT NULL, state TEXT NOT NULL, source TEXT NOT NULL REFERENCES evidence(id),
+      quote TEXT NOT NULL, previous TEXT REFERENCES entries(id));
+    CREATE UNIQUE INDEX IF NOT EXISTS one_current ON entries(scope,owner,field)
+      WHERE state='current';
+    CREATE INDEX IF NOT EXISTS by_source_session ON evidence(session,origin);
+    """)
+    return db
+
+
+def evidence(db, ident, session, role, origin, raw, body):
+    db.execute("INSERT OR IGNORE INTO evidence VALUES(?,?,?,?,?,?)",
+               (ident, session, role, origin, raw, body))
+    return ident
+
+
+def sync(db, session, path, closed=False):
+    """Advance only across complete records. Preserve original bytes, including invalid full lines."""
+    if not path or not Path(path).is_file():
+        return
+    path = str(Path(path).resolve())
+    row = db.execute("SELECT * FROM streams WHERE session=? AND path=?", (session, path)).fetchone()
+    pos = row["pos"] if row else 0
+    with open(path, "rb") as src:
+        def anchor(at):
+            src.seek(max(0, at - 256))
+            return fingerprint(src.read(min(256, at)))
+
+        if row and (os.fstat(src.fileno()).st_size < pos or anchor(pos) != row["anchor"]):
+            pos = 0
+        src.seek(pos)
+        while True:
+            raw = src.readline()
+            if not raw:
+                break
+            complete = raw.endswith(b"\n")
+            if not complete and not closed:
+                break
+            try:
+                obj = json.loads(raw)
+            except (ValueError, UnicodeError):
+                if not complete:
+                    break
+                obj = {}
+            obj = obj if isinstance(obj, dict) else {}
+            msg = obj.get("message")
+            msg = msg if isinstance(msg, dict) else {}
+            content = msg.get("content", "")
+            if isinstance(content, list):
+                content = "\n".join(b["text"] for b in content if isinstance(b, dict)
+                                    and isinstance(b.get("text"), str) and b.get("type") == "text")
+            role = str(msg.get("role") or obj.get("type") or "record")
+            if obj.get("isMeta") or obj.get("isSidechain"):
+                role = "context"
+            ident = fingerprint("jsonl", session, path, pos, raw)
+            evidence(db, ident, session, role, "jsonl", raw, content if isinstance(content, str) else "")
+            db.execute("INSERT OR IGNORE INTO locations VALUES(?,?,?)", (ident, path, pos))
+            pos += len(raw)
+        end_anchor = anchor(pos)
+        unfinished = os.fstat(src.fileno()).st_size > pos
+    db.execute("INSERT OR REPLACE INTO streams VALUES(?,?,?,?,?)",
+               (session, path, pos, end_anchor, int(closed and not unfinished)))
+
+
+def get_session(db, session):
+    return db.execute("SELECT * FROM sessions WHERE session=?", (session,)).fetchone()
+
+
+def capture_prompt(db, event):
+    session, prompt = event["session_id"], event["prompt"]
+    offsets = list(map(tuple, db.execute("SELECT path,pos FROM streams WHERE session=? ORDER BY path", (session,))))
+    ident = fingerprint("prompt", session, json.dumps(offsets), event.get("prompt_id", ""), prompt)
+    evidence(db, ident, session, "user", "prompt", prompt.encode(), prompt)
+    db.execute("""INSERT INTO sessions(session,prompt) VALUES(?,?)
+                  ON CONFLICT(session) DO UPDATE SET prompt=excluded.prompt""", (session, ident))
+    return ident
+
+
+def clean(obj, key, maximum):
+    item = obj.get(key)
+    if not isinstance(item, str) or not item.strip() or len(item) > maximum:
+        raise ValueError(f"{key} must contain 1–{maximum} characters")
+    return item.strip()
+
+
+def apply_entry(db, obj):
+    scope = clean(obj, "scope", 12)
+    if scope not in ("task", "global", "turn"):
+        raise ValueError("scope must be task, global or turn")
+    field = clean(obj, "field", 80)
+    if not (field in ("goal", "progress", "next", "status") or
+            (field.startswith(("decision.", "preference.")) and field.split(".", 1)[1].strip())):
+        raise ValueError("unknown field")
+    if scope != "task" and not field.startswith("preference."):
+        raise ValueError("global and turn scope only accept preference.*")
+    source = clean(obj, "source", 64)
+    src = db.execute("SELECT * FROM evidence WHERE id=?", (source,)).fetchone()
+    quote = clean(obj, "quote", 800)
+    if not src or quote not in src["body"]:
+        raise ValueError("quote must be an exact excerpt of the cited evidence")
+    mode = obj.get("mode", "confirm")
+    if mode not in ("confirm", "propose", "retract"):
+        raise ValueError("invalid mode")
+    if src["role"] != "user" and (src["role"] not in ("assistant", "handoff") or
+            (mode != "propose" and field not in ("progress", "next"))):
+        raise ValueError("this update requires a user source")
+    owner = ""
+    if scope == "task":
+        owner = clean(obj, "task", 100)
+        if "\n" in owner or "\r" in owner:
+            raise ValueError("task title must fit on one line")
+    if scope == "turn":
+        session = get_session(db, src["session"])
+        if not session or source != session["prompt"]:
+            raise ValueError("turn scope requires this session's current prompt")
+        owner = source
+    value = "" if mode == "retract" else clean(obj, "value", 1200)
+    if field == "status" and mode != "retract" and value not in ("active", "done"):
+        raise ValueError("status must be active or done")
+    previous = obj.get("previous")
+    ident = fingerprint(scope, owner, field, value, mode, source, quote, previous or "")
+    if db.execute("SELECT 1 FROM entries WHERE id=?", (ident,)).fetchone():
+        return ident
+    current = db.execute("""SELECT id FROM entries WHERE scope=? AND owner=? AND field=?
+                            AND state='current'""", (scope, owner, field)).fetchone()
+    if mode != "propose" and (current["id"] if current else None) != previous:
+        raise ValueError("stale update: inspect the current field and supply its id as previous")
+    if mode == "retract" and not current:
+        raise ValueError("field has no current value")
+    if owner and scope == "task":
+        db.execute("INSERT OR IGNORE INTO tasks VALUES(?)", (owner,))
+    if current and mode != "propose":
+        db.execute("UPDATE entries SET state='superseded' WHERE id=?", (previous,))
+    state = {"propose": "proposed", "confirm": "current", "retract": "retracted"}[mode]
+    db.execute("INSERT INTO entries VALUES(?,?,?,?,?,?,?,?,?)",
+               (ident, scope, owner, field, value, state, source, quote, previous))
+    if scope == "task" and mode == "confirm" and src["origin"] in ("prompt", "handoff"):
+        db.execute("UPDATE sessions SET task=? WHERE session=? AND prompt=?",
+                   (owner, src["session"], source if src["origin"] == "prompt" else obj.get("prompt")))
+    return ident
+
+
+def task_rows(db, title, history=False):
+    condition = "" if history else " AND state='current'"
+    return db.execute("""SELECT e.*, s.role AS source_role FROM entries e
+                         JOIN evidence s ON s.id=e.source WHERE scope='task' AND owner=?""" + condition +
+                      " ORDER BY e.rowid DESC", (title,)).fetchall()
+
+
+def task_titles(db):
+    return [r[0] for r in db.execute("""SELECT t.title FROM tasks t
+      WHERE EXISTS(SELECT 1 FROM entries e WHERE e.owner=t.title AND e.scope='task' AND e.state='current')
+      AND NOT EXISTS(SELECT 1 FROM entries e WHERE e.owner=t.title AND e.scope='task'
+      AND e.field='status' AND e.state='current' AND e.value='done') ORDER BY t.title""")]
+
+
+def migrate(db, project, old_root=None):
+    config_file = project / ".claude/scripts/remember.config.json"
+    cfg = json.loads(config_file.read_text("utf-8-sig")) if config_file.is_file() else {}
+    base = project / ".claude/memory"
+    logs = Path(old_root or os.getenv("REMEMBER_CHATLOG_ROOT") or cfg.get("chatlogRoot") or base / "chatlog")
+    atoms = Path(os.getenv("REMEMBER_ATOMS_FILE") or cfg.get("atomsFile") or logs.parent / "atoms/atoms.md")
+    paths = set(logs.glob("????????/*.md")) | {logs / "_pending.md", atoms}
+    added = 0
+    for p in sorted(paths):
+        if p.is_file():
+            raw = p.read_bytes()
+            full = str(p.resolve())
+            ident = fingerprint("legacy", full, raw)
+            before = db.total_changes
+            evidence(db, ident, "v1", "legacy", full, raw, raw.decode("utf-8-sig", errors="replace"))
+            added += db.total_changes - before
+    return added
