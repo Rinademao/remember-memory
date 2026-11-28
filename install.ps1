@@ -14,4 +14,8 @@ if (Get-Command py -ErrorAction SilentlyContinue) {
 } else {
     & python @arguments
 }
-exit $LASTEXITCODE
+$exitCode = $LASTEXITCODE
+if ($exitCode -eq 0 -and -not $ApplySettings) {
+    Write-Host 'Hook configuration preview. Run install.ps1 with -ApplySettings to enable hooks.'
+}
+exit $exitCode

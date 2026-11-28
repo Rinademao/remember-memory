@@ -13,7 +13,9 @@ git clone https://github.com/Rinademao/remember-memory.git
 py -3 .\remember-memory\install.py --dir "D:\你的项目"
 ```
 
-macOS/Linux 用 `python3 ./remember-memory/install.py --dir /path/to/project`。有 Node.js 的环境也可以从源码运行 `node bin/install.js -d <项目目录>`。安装后重开目标项目的 Claude Code 会话。
+Windows 找不到 `py` 时可用 `python`。macOS/Linux 用 `python3 ./remember-memory/install.py --dir /path/to/project`。有 Node.js 的环境也可以从源码运行 `node bin/install.js -d <项目目录>`。安装后重开目标项目的 Claude Code 会话。
+
+使用 PowerShell 安装入口时，运行 `.\remember-memory\install.ps1 -ProjectDir "D:\你的项目" -ApplySettings` 启用钩子。省略 `-ApplySettings` 会复制运行时并预览钩子配置。
 
 安装器把四个钩子合并进项目的 `.claude/settings.local.json`，保留已有的其他钩子和权限配置。改写前的文件备份在 `.claude/remember/backups/`。使用 `--no-settings` 可以先复制运行时并查看钩子配置。移动项目或 Python 解释器后，重跑安装器更新路径。
 
@@ -37,7 +39,7 @@ macOS/Linux 用 `python3 ./remember-memory/install.py --dir /path/to/project`。
 
 每条记忆带有作用域。项目默认、特定任务和本轮例外可以共用同一个字段键，例如 `preference.language`。更具体的作用域优先。本轮例外随下一条用户输入失效。候选记录只供检查，开场及自动任务恢复只使用当前确认值。
 
-数据库使用 SQLite 事务和 WAL。修改已有字段时必须提交旧版本 ID，两个会话同时改同一个决定时，过期的更新会收到冲突提示。任务选择使用可检查的名称匹配、英文词和中文相邻字匹配。主题换了说法时可以直接指定任务名。
+数据库使用 SQLite 事务和 WAL。修改已有字段时必须提交旧版本 ID，两个会话同时改同一个决定时，过期的更新会收到冲突提示。任务选择使用可检查的名称匹配、英文词和中文相邻字匹配。插问未命中任务时，后续说「继续」还能接上同一会话里最近一次明确匹配的任务。主题换了说法时可以直接指定任务名。
 
 ## 查看交接与出处
 

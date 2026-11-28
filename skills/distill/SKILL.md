@@ -5,6 +5,9 @@ description: 从 Remember 已采集的会话中整理有出处的任务交接与
 
 # 整理记忆
 
-使用本项目的 remember skill 和 `.claude/remember/runtime/remember.py`。从本轮 hook 的 prompt_source 开始，用 recent 找到同会话的记录，必要时用 source 打开原文。针对用户明确指定的任务整理 goal、decision、progress 和 next。每项写入都引用具体记录和逐字摘录，沿用相同主题键完成更正。助手推测用 propose，用户明确表示长期采用时才确认长期偏好。
+使用本项目的 remember skill 中的 CLI 命令和写入协议。
 
-旧版用 legacy 列出已导入的档案，再用 source 按需读取。旧 Markdown 缺少结构化发言者信息，需要用户确认后才能把其中的推测写成当前偏好。新增或改过的旧文件可再次运行 migrate。v2 按文件内容导入，因此同一天可以处理多次。
+1. 用 `recent <prompt_source>` 列出当前会话的证据，再用 `source <id>` 核对要引用的完整原话。整理旧档时用 `legacy` 查来源。新增旧档可用 `migrate` 导入。
+2. 按任务归类。先用 `list` 找已有任务，接着用 `show "任务名"` 和 `defaults` 查当前值。把目标、决定、进度和下一步归到对应任务。沿用主题键与旧版本 ID 更正同一项。
+3. 对有逐字引用的明确用户决定或偏好用 `apply` 确认，选择符合原话的作用域。助手推测有可引用来源时用 `propose`。旧 Markdown 中发言者或作用域不明确时，把内容列作待确认。用户确认后，用新的用户原话作为来源。助手实际完成的进度可用 `checkpoint`，引用当前 prompt。
+4. 用 `show` 或 `defaults` 核对已保存的值。按任务简短汇报已保存的变化、仍待确认的内容和适用范围。用户需要核对时给出引用。遇到写入失败时明确指出仍未保存的条目。

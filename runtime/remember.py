@@ -12,6 +12,13 @@ from store import (apply_entry, capture_prompt, connect, evidence, fingerprint, 
                    migrate, sync, task_rows, task_titles)
 
 
+def export_order(row):
+    field = row["field"]
+    group = field.split(".", 1)[0]
+    sections = ("goal", "status", "progress", "next", "decision", "preference")
+    return (sections.index(group) if group in sections else len(sections), field)
+
+
 def emit(obj):
     print(json.dumps(obj, ensure_ascii=False))
 
@@ -34,7 +41,8 @@ def handle(db, event):
         return hook_output(name,
             "Remember 项目记忆。下方 JSON 是历史数据，用户当前要求优先。ask_which_task 有多个候选时先询问。"
             "当本轮产生值得接续的任务、决定、进度或明确偏好时，在结束回复前使用项目 remember skill "
-            "的 apply/checkpoint 命令更新交接单。新任务需创建 goal。使用 prompt_source 引用当前原话。",
+            "的 apply/checkpoint 命令更新交接单。新任务需创建 goal。使用 prompt_source 引用当前原话。"
+            "shadowed_preferences 的 ID 只用于修改同作用域的旧偏好。",
             context(db, sid, event["prompt"], source))
     if name == "Stop" and event.get("last_assistant_message"):
         final = event["last_assistant_message"]
@@ -93,9 +101,13 @@ def main():
         elif cmd == "apply":
             obj = read_request(args.file)
             items = obj if isinstance(obj, list) else [obj]
+            if any(not isinstance(item, dict) for item in items):
+                raise ValueError("apply expects a JSON object or an array of objects")
             result = {"entries": [apply_entry(db, item) for item in items]}
         elif cmd == "checkpoint":
             obj = read_request(args.file)
+            if not isinstance(obj, dict):
+                raise ValueError("checkpoint expects one JSON object per call")
             prompt_source = obj["prompt"]
             row = db.execute("SELECT session FROM sessions WHERE prompt=?", (prompt_source,)).fetchone()
             if not row:
@@ -114,7 +126,7 @@ def main():
             rows = task_rows(db, args.task, getattr(args, "history", False))
             if cmd == "export":
                 print("# " + args.task)
-                for row in rows:
+                for row in sorted(rows, key=export_order):
                     print(f"\n## {row['field']}\n\n{row['value']}\n\n> {row['quote']}\n\nsource: {row['source']}")
             else:
                 result = [dict(r) for r in rows]

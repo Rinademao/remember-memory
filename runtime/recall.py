@@ -21,18 +21,21 @@ def terms(text):
 def route(db, session, prompt):
     titles = task_titles(db)
     text = normalize(prompt)
-    exact = [t for t in titles if normalize(t) and normalize(t) in text]
+    tokens = terms(prompt)
+    exact = []
+    keywords = []
+    for title in titles:
+        key = normalize(title)
+        title_terms = terms(title)
+        if key and key in text and (not key.isascii() or len(key) > 3 or key in tokens):
+            exact.append(title)
+        overlap = len(title_terms & tokens)
+        if overlap and overlap >= min(2, len(title_terms)) and overlap * 2 >= len(title_terms):
+            keywords.append(title)
     if exact:
         return exact
-    tokens = terms(prompt)
-    matches = []
-    for title in titles:
-        title_terms = terms(title)
-        overlap = len(title_terms & tokens)
-        if overlap >= 2 and overlap / len(title_terms) >= 0.5:
-            matches.append(title)
-    if matches:
-        return matches
+    if keywords:
+        return keywords
     prior = get_session(db, session)
     bound = prior["task"] if prior else None
     new_topic = bool(re.search(r"另[一外]|新任务|换个|new (task|topic)", prompt, re.I))
@@ -63,21 +66,28 @@ def preferences(db, scope, owner):
 def context(db, session, prompt, source):
     candidates = route(db, session, prompt)
     title = candidates[0] if len(candidates) == 1 else None
-    db.execute("UPDATE sessions SET task=? WHERE session=?", (title, session))
     data = {"prompt_source": source, "matched_task": title}
-    overridden = set()
+    overrides = preferences(db, "turn", source)
+    turn_fields = {r["field"] for r in overrides}
+    task_fields = set()
+    shadowed = []
     if title:
+        db.execute("UPDATE sessions SET task=? WHERE session=?", (title, session))
         rows = sorted(task_rows(db, title), key=lambda r: r["field"] not in ("goal", "progress", "next"))
-        data["handoff"] = [compact(r) for r in rows[:12]]
-        overridden.update(r["field"] for r in rows)
+        task_fields = {r["field"] for r in rows}
+        data["handoff"] = [compact(r) for r in rows if r["field"] not in turn_fields][:12]
+        shadowed.extend({"scope": "task", "field": r["field"], "id": r["id"]}
+                        for r in rows if r["field"] in turn_fields)
     elif candidates:
         data["ask_which_task"] = candidates[:8]
-    overrides = preferences(db, "turn", source)
     data["turn_preferences"] = [compact(r) for r in overrides]
-    overridden.update(r["field"] for r in overrides)
-    if title:
-        data["handoff"] = [r for r in data["handoff"] if r["field"] not in {x["field"] for x in overrides}]
-    data["project_defaults"] = [compact(r) for r in preferences(db, "global", "") if r["field"] not in overridden][:8]
+    defaults = preferences(db, "global", "")
+    overridden = turn_fields | task_fields
+    data["project_defaults"] = [compact(r) for r in defaults if r["field"] not in overridden][:8]
+    shadowed.extend({"scope": "global", "field": r["field"], "id": r["id"]}
+                    for r in defaults if r["field"] in overridden)
+    if shadowed:
+        data["shadowed_preferences"] = shadowed[:16]
     return data
 
 

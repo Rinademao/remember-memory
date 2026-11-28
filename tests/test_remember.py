@@ -81,6 +81,12 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(self.cmd("source", next_entry["source"], "--meta")["role"], "handoff")
         self.assertNotIn("网站", str(result))
         self.assertFalse(self.prompt("另开一个旅行计划", "fresh")["matched_task"])
+        self.assertEqual(self.prompt("继续", "fresh")["matched_task"], "作品集")
+        self.assertEqual(self.prompt("作品集和网站", "fresh")["ask_which_task"], ["作品集", "网站"])
+        self.assertEqual(self.prompt("继续", "fresh")["matched_task"], "作品集")
+        self.assertEqual(self.prompt("继续网站", "fresh")["matched_task"], "网站")
+        self.assertIsNone(self.prompt("为什么天空是蓝色的", "fresh")["matched_task"])
+        self.assertEqual(self.prompt("继续", "fresh")["matched_task"], "网站")
         unknown = self.prompt("继续准备考试", "unbound")
         self.assertIsNone(unknown["matched_task"])
         self.assertNotIn("ask_which_task", unknown)
@@ -88,18 +94,29 @@ class Pipeline(unittest.TestCase):
 
     def test_scope_replacement_retraction_and_proposals(self):
         src = self.prompt("以后默认中文，作品集用英文")["prompt_source"]
-        self.apply(src, "preference.language", "中文", scope="global")
-        self.apply(src, "preference.language", "英文")
+        global_id = self.apply(src, "preference.language", "中文", scope="global")
+        task_id = self.apply(src, "preference.language", "英文")
         src2 = self.prompt("作品集先做 A")["prompt_source"]
         first = self.apply(src2, "decision.demo", "A")
-        choice = self.prompt("作品集改为 B，这次用法文")
+        request = "作品集改为 B，这次用法文，作品集以后用西班牙文，项目默认改为日文"
+        choice = self.prompt(request)
         self.assertFalse(choice["project_defaults"])
+        self.assertEqual(choice["shadowed_preferences"],
+                         [{"scope": "global", "field": "preference.language", "id": global_id}])
         src3 = choice["prompt_source"]
         self.apply(src3, "preference.language", "法文", scope="turn")
         # Replay the same submit before the transcript advances.
-        result = self.prompt("作品集改为 B，这次用法文")
+        result = self.prompt(request)
         self.assertEqual(result["turn_preferences"][0]["value"], "法文")
         self.assertFalse(any(r["field"] == "preference.language" for r in result["handoff"]))
+        self.assertFalse(result["project_defaults"])
+        self.assertCountEqual(result["shadowed_preferences"], [
+            {"scope": "task", "field": "preference.language", "id": task_id},
+            {"scope": "global", "field": "preference.language", "id": global_id},
+        ])
+        previous = {item["scope"]: item["id"] for item in result["shadowed_preferences"]}
+        self.apply(src3, "preference.language", "日文", scope="global", previous=previous["global"])
+        self.apply(src3, "preference.language", "西班牙文", previous=previous["task"])
         second = self.apply(src3, "decision.demo", "B", previous=first)
         self.assertEqual(second, self.apply(src3, "decision.demo", "B", previous=first))
         src4 = self.prompt("作品集以后也许用 C")["prompt_source"]
@@ -107,16 +124,36 @@ class Pipeline(unittest.TestCase):
         result = self.prompt("继续作品集", "fresh")
         self.assertFalse(result["turn_preferences"])
         fields = {r["field"]: r["value"] for r in result["handoff"]}
-        self.assertEqual(fields, {"preference.language": "英文", "decision.demo": "B"})
+        self.assertEqual(fields, {"preference.language": "西班牙文", "decision.demo": "B"})
         scope = self.prompt("别的话题", "other")["project_defaults"]
-        self.assertEqual(scope[0]["value"], "中文")
-        self.assertEqual(self.run_cmd([sys.executable, self.cli, "source", src3]), "作品集改为 B，这次用法文")
+        self.assertEqual(scope[0]["value"], "日文")
+        self.assertEqual(self.run_cmd([sys.executable, self.cli, "source", src3]), request)
         src5 = self.prompt("取消这个决定")["prompt_source"]
         self.cmd("apply", data=dict(scope="task", task="作品集", field="decision.demo",
                                    mode="retract", previous=second, source=src5, quote="取消"))
         history = self.cmd("show", "作品集", "--history")
         self.assertCountEqual([r["state"] for r in history if r["field"] == "decision.demo"],
                               ["superseded", "superseded", "proposed", "retracted"])
+
+    def test_short_title_and_export_order(self):
+        task = "API"
+        src = self.prompt("API active done use English choice progress next")["prompt_source"]
+        for field, value in [("progress", "progress"), ("preference.language", "English"),
+                             ("goal", "API"), ("decision.demo", "choice"), ("next", "next")]:
+            self.apply(src, field, value, task=task)
+        status = self.apply(src, "status", "active", task=task)
+        self.assertEqual(self.prompt("继续 API", "fresh")["matched_task"], task)
+        self.assertIsNone(self.prompt("Explain capital assets", "fresh")["matched_task"])
+        exported = self.run_cmd([sys.executable, self.cli, "export", task])
+        self.assertEqual([line[3:] for line in exported.splitlines() if line.startswith("## ")],
+                         ["goal", "status", "progress", "next", "decision.demo", "preference.language"])
+        src = self.prompt("API is done")["prompt_source"]
+        done = self.apply(src, "status", "done", task=task, previous=status)
+        self.assertEqual(self.cmd("list"), {"active": [], "all": ["API"]})
+        reopen = self.prompt("reopen API, mark it active", "fresh")
+        self.assertIsNone(reopen["matched_task"])
+        self.apply(reopen["prompt_source"], "status", "active", task=task, previous=done)
+        self.assertEqual(self.prompt("继续", "fresh")["matched_task"], task)
 
     def test_capture_bytes_partial_line_restart_and_concurrency(self):
         row = {"uuid": "m1", "message": {"role": "assistant", "content": [
@@ -184,8 +221,12 @@ class Pipeline(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt" and shutil.which("powershell"), "Windows PowerShell required")
     def test_powershell_installer(self):
-        self.run_cmd(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                      REPO / "install.ps1", "-ProjectDir", self.root, "-ApplySettings"])
+        installer = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                     REPO / "install.ps1", "-ProjectDir", self.root]
+        before = self.settings.read_bytes()
+        self.assertIn("with -ApplySettings to enable hooks", self.run_cmd(installer))
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.run_cmd([*installer, "-ApplySettings"])
         self.assertTrue(self.prompt("hello")["prompt_source"])
 
 
