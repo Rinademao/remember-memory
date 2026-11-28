@@ -5,6 +5,10 @@ import unicodedata
 
 from store import get_session, task_rows, task_titles
 
+NEGATED_ACTION = re.compile(
+    r"^(?:(?:请|先)\s*)?(?:不要|别|不再|暂不|不用)\s*(?:继续|接着|做|推进|恢复|看|管)|"
+    r"^(?:暂缓|暂停|暂时搁置)|\b(?:don't|do not)\s+(?:continue|resume|work on)\b", re.I)
+
 
 def normalize(text):
     return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
@@ -46,6 +50,11 @@ def exact_titles(titles, prompt, text):
 
 def route(db, session, prompt):
     titles = task_titles(db)
+    clauses = re.split(r"[，,。；;!?！？\n]+|而是|改做|\bbut\b", prompt, flags=re.I)
+    positive = [clause for clause in clauses if not NEGATED_ACTION.search(clause.lstrip())]
+    excluded_clause = len(positive) != len(clauses)
+    if excluded_clause:
+        prompt = " ".join(positive).strip()
     text = normalize(prompt)
     exact = exact_titles(titles, prompt, text)
     if exact:
@@ -63,9 +72,10 @@ def route(db, session, prompt):
     bound = prior["task"] if prior else None
     new_topic = bool(re.search(r"另[一外]|新任务|换个|new (task|topic)", prompt, re.I))
     # An explicit new subject must not fall back to the previous task.
-    bare_continuation = bool(re.fullmatch(r"(请|我们)?(继续|接着|恢复)(吧|做|上次的事|上次|上回)?|"
-                                          r"(please)?(continue|resume)(please)?|上次做到哪[了里]?|下一步呢?", text))
-    if new_topic:
+    bare_continuation = bool(re.fullmatch(
+        r"(请|我们)?(继续|接着|恢复)(吧|做|来|聊|上次的事|上次|上回|刚才那个|刚才的事|上一个任务)?|"
+        r"(please)?(continue|resume)(please)?|上次做到哪[了里]?|下一步呢?|接下来(做什么|怎么做)", text))
+    if new_topic or excluded_clause:
         return []
     if bound in titles and (bare_continuation or re.search(
             r"^(这次|这里|这个|上面|改成|改为|改回|换成|把它|下一步|刚才|那就|this time|instead|change it)",
@@ -84,7 +94,13 @@ def compact(row):
 def preferences(db, scope, owner):
     return db.execute("""SELECT e.*, s.role AS source_role FROM entries e JOIN evidence s ON s.id=e.source
                          WHERE scope=? AND owner=? AND state='current'
-                         ORDER BY e.rowid DESC LIMIT 20""", (scope, owner)).fetchall()
+                         ORDER BY e.rowid DESC""", (scope, owner)).fetchall()
+
+
+def bounded_records(data, rows, limit):
+    if len(rows) > limit or any(len(r["value"]) > 450 for r in rows[:limit]):
+        data["memory_truncated"] = True
+    return [compact(r) for r in rows[:limit]]
 
 
 def context(db, session, prompt, source):
@@ -97,27 +113,41 @@ def context(db, session, prompt, source):
     shadowed = []
     if title:
         db.execute("UPDATE sessions SET task=? WHERE session=?", (title, session))
-        rows = sorted(task_rows(db, title), key=lambda r: r["field"] not in ("goal", "progress", "next"))
+        rows = task_rows(db, title)
         task_fields = {r["field"] for r in rows}
-        data["handoff"] = [compact(r) for r in rows if r["field"] not in turn_fields][:12]
+        active_rows = [r for r in rows if r["field"] not in turn_fields]
+        task_preferences = [r for r in active_rows if r["field"].startswith("preference.")]
+        task_details = [r for r in active_rows if not r["field"].startswith("preference.")]
+        task_details.sort(key=lambda r: r["field"].startswith("decision."))
+        data["handoff"] = bounded_records(data, task_preferences, 8) + bounded_records(data, task_details, 12)
         shadowed.extend({"scope": "task", "field": r["field"], "id": r["id"]}
                         for r in rows if r["field"] in turn_fields)
     elif candidates:
         data["ask_which_task"] = candidates[:8]
-    data["turn_preferences"] = [compact(r) for r in overrides]
+    data["turn_preferences"] = bounded_records(data, overrides, 8)
     defaults = preferences(db, "global", "")
     overridden = turn_fields | task_fields
-    data["project_defaults"] = [compact(r) for r in defaults if r["field"] not in overridden][:8]
+    data["project_defaults"] = bounded_records(data, [r for r in defaults if r["field"] not in overridden], 8)
     shadowed.extend({"scope": "global", "field": r["field"], "id": r["id"]}
                     for r in defaults if r["field"] in overridden)
     if shadowed:
         data["shadowed_preferences"] = shadowed[:16]
+        if len(shadowed) > 16:
+            data["memory_truncated"] = True
     return data
 
 
 def hook_output(event_name, instruction, data):
     # Bound structured records before serialization so the JSON stays valid.
     while len(json.dumps(data, ensure_ascii=False)) > 7000:
+        data["memory_truncated"] = True
+        handoff = data.get("handoff", [])
+        if handoff and handoff[-1]["field"].startswith("decision."):
+            handoff.pop()
+            continue
+        if data.get("shadowed_preferences"):
+            data["shadowed_preferences"].pop()
+            continue
         lists = [v for v in data.values() if isinstance(v, list) and v]
         if not lists:
             break

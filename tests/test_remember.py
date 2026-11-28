@@ -60,8 +60,8 @@ class Pipeline(unittest.TestCase):
             self.assertEqual(block["hookEventName"], event)
             return json.loads(block["additionalContext"].split("\n", 1)[1])
 
-    def prompt(self, message, session="one"):
-        return self.hook("UserPromptSubmit", session, prompt=message)
+    def prompt(self, message, session="one", **extra):
+        return self.hook("UserPromptSubmit", session, prompt=message, **extra)
 
     def apply(self, source, field, value, task="作品集", scope="task", **extra):
         obj = dict(source=source, field=field, value=value, scope=scope, task=task, quote=value, **extra)
@@ -99,14 +99,14 @@ class Pipeline(unittest.TestCase):
         src2 = self.prompt("作品集先做 A")["prompt_source"]
         first = self.apply(src2, "decision.demo", "A")
         request = "作品集改为 B，这次用法文，作品集以后用西班牙文，项目默认改为日文"
-        choice = self.prompt(request)
+        choice = self.prompt(request, prompt_id="language-change")
         self.assertFalse(choice["project_defaults"])
         self.assertEqual(choice["shadowed_preferences"],
                          [{"scope": "global", "field": "preference.language", "id": global_id}])
         src3 = choice["prompt_source"]
         self.apply(src3, "preference.language", "法文", scope="turn")
         # Replay the same submit before the transcript advances.
-        result = self.prompt(request)
+        result = self.prompt(request, prompt_id="language-change")
         self.assertEqual(result["turn_preferences"][0]["value"], "法文")
         self.assertFalse(any(r["field"] == "preference.language" for r in result["handoff"]))
         self.assertFalse(result["project_defaults"])
@@ -191,6 +191,94 @@ class Pipeline(unittest.TestCase):
                 self.assertEqual(result.stderr.strip(), "Remember: checkpoint value must be a string")
         self.assertEqual(self.cmd("doctor")["sources"], before)
         self.assertEqual(self.cmd("list")["all"], [])
+
+    def test_turn_without_host_id_and_history_search(self):
+        message = "记录编号 KELP-8313，这次用英文"
+        first = self.prompt(message)["prompt_source"]
+        self.apply(first, "preference.language", "英文", scope="turn")
+        second = self.prompt(message)
+        self.assertNotEqual(second["prompt_source"], first)
+        self.assertFalse(second["turn_preferences"])
+        self.prompt("找回历史内容", "fresh")
+        results = self.cmd("search", "kelp-8313", "--session", "one")
+        self.assertCountEqual([row["id"] for row in results], [first, second["prompt_source"]])
+        self.assertTrue(all(row["excerpt"] == message and row["role"] == "user" for row in results))
+
+    def test_preference_survives_full_handoff_and_negated_task(self):
+        src = self.prompt("Apollo 采用说明，默认中文，这个任务用英文")["prompt_source"]
+        self.apply(src, "goal", "说明", task="Apollo")
+        self.apply(src, "preference.language", "中文", scope="global")
+        self.apply(src, "preference.language", "英文", task="Apollo")
+        for i in range(12):
+            self.apply(src, f"decision.item{i:02}", "说明", task="Apollo")
+        result = self.prompt("继续 Apollo", "fresh")
+        self.assertTrue(result["memory_truncated"])
+        self.assertEqual([r["value"] for r in result["handoff"] if r["field"] == "preference.language"], ["英文"])
+        self.assertFalse(result["project_defaults"])
+        self.assertIsNone(self.prompt("不要继续 Apollo，先讨论一个新任务", "fresh")["matched_task"])
+        for message in ("继续刚才那个", "接着来", "接下来做什么"):
+            self.assertEqual(self.prompt(message, "fresh")["matched_task"], "Apollo")
+
+    def test_confirmed_preferences_use_quoted_words_and_retract_uses_fresh_prompt(self):
+        src = self.prompt("验收条件")["prompt_source"]
+        data = dict(scope="global", field="preference.language", value="西班牙文", source=src, quote="验收条件")
+        self.cmd("apply", data=data, ok=False)
+        self.cmd("apply", data={**data, "mode": "propose"})
+        self.assertEqual(self.cmd("defaults"), [])
+        old = self.prompt("以后默认用中文")["prompt_source"]
+        previous = self.apply(old, "preference.language", "中文", scope="global")
+        retract = dict(scope="global", field="preference.language", mode="retract", previous=previous,
+                       source=old, quote="以后默认用中文")
+        current = self.prompt("撤销项目语言偏好")["prompt_source"]
+        self.cmd("apply", data=retract, ok=False)
+        self.cmd("apply", data={**retract, "source": current, "quote": "撤销项目语言偏好"})
+        self.assertEqual(self.cmd("defaults"), [])
+
+    def test_shared_root_namespaces_projects_and_reuses_relative_install_path(self):
+        src = self.prompt("项目 A 默认中文")["prompt_source"]
+        # An existing old custom database is copied only by explicit adoption.
+        base = self.root / "custom"
+        base.mkdir()
+        original = self.root / ".claude/memory/remember-v2/memory.sqlite3"
+        self.apply(src, "preference.language", "中文", scope="global")
+        with closing(sqlite3.connect(original)) as source, closing(sqlite3.connect(base / original.name)) as old:
+            source.backup(old)
+        self.env["REMEMBER_DB_DIR"] = "custom"
+        self.install()
+        self.env.pop("REMEMBER_DB_DIR")
+        self.cmd("migrate", "--adopt-unscoped-db")
+        self.assertEqual(self.cmd("defaults")[0]["value"], "中文")
+        other = self.root / "project-b"
+        other.mkdir()
+        # The installer runs from the parent directory, while the CLI runs in the target project.
+        self.env["REMEMBER_DB_DIR"] = "../custom"
+        self.run_cmd([sys.executable, REPO / "install.py", "-d", other])
+        self.env["REMEMBER_DB_DIR"] = str(base)
+        other_cli = other / ".claude/remember/runtime/remember.py"
+        self.assertIn("中文", self.run_cmd([sys.executable, self.cli, "defaults"]))
+        self.assertEqual(json.loads(self.run_cmd([sys.executable, other_cli, "defaults"])), [])
+        self.env.pop("REMEMBER_DB_DIR")
+        result = subprocess.run([sys.executable, other_cli, "doctor"], cwd=other, env=self.env, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(list(base.glob("*/memory.sqlite3"))), 2)
+
+    def test_late_closed_transcript_and_shared_settings_upgrade(self):
+        settings = self.settings.parent / "settings.json"
+        old = 'powershell -NoProfile -ExecutionPolicy Bypass -File "{{PROJECT_DIR}}/.claude/scripts/load-last-chat.ps1"'
+        other = {"type": "command", "command": "echo shared"}
+        config = {"hooks": {"SessionStart": [{"matcher": "startup", "hooks": [
+            {"type": "command", "command": old}, other]}]}}
+        settings.write_text(json.dumps(config), encoding="utf8")
+        self.install()
+        self.assertEqual(json.loads(settings.read_text("utf8"))["hooks"]["SessionStart"][0]["hooks"], [other])
+        backups = self.root / ".claude/remember/backups"
+        self.assertTrue(any(json.loads(p.read_text("utf8")) == config for p in backups.rglob("settings.json")))
+        self.log.write_bytes(b'{"message":{"role":"user","content":"early"}}\n')
+        self.hook("SessionEnd")
+        with self.log.open("ab") as f:
+            f.write(b'{"message":{"role":"assistant","content":"late row"}}\n')
+        self.hook("SessionStart", "fresh")
+        self.assertEqual(self.cmd("search", "late row")[0]["session"], "one")
 
     def test_capture_bytes_partial_line_restart_and_concurrency(self):
         row = {"uuid": "m1", "message": {"role": "assistant", "content": [

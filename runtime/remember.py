@@ -7,9 +7,9 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from recall import compact, context, hook_output, preferences
-from store import (apply_entry, capture_prompt, connect, evidence, fingerprint, get_session,
-                   migrate, sync, task_rows, task_titles)
+from recall import bounded_records, context, hook_output, preferences
+from store import (adopt_unscoped, apply_entry, capture_prompt, connect, database_root, evidence,
+                   fingerprint, get_session, migrate, sync, task_rows, task_titles)
 
 
 def export_order(row):
@@ -30,19 +30,28 @@ def handle(db, event):
         raise ValueError("missing session_id")
     if name == "SessionStart":
         # Finish any interrupted capture before exposing context; use durable per-stream offsets.
-        for row in db.execute("SELECT * FROM streams WHERE closed=0").fetchall():
-            sync(db, row["session"], row["path"])
+        for row in db.execute("SELECT * FROM streams").fetchall():
+            if row["closed"]:
+                try:
+                    if Path(row["path"]).stat().st_size == row["pos"]:
+                        continue
+                except FileNotFoundError:
+                    continue
+            sync(db, row["session"], row["path"], bool(row["closed"]))
     sync(db, sid, event.get("transcript_path"), name == "SessionEnd")
     if name == "SessionStart":
+        data = {}
+        data["project_defaults"] = bounded_records(data, preferences(db, "global", ""), 8)
         return hook_output(name, "Remember 已启用。以下是本项目有来源的默认偏好。",
-                           {"project_defaults": [compact(r) for r in preferences(db, "global", "")[:8]]})
+                           data)
     if name == "UserPromptSubmit":
         source = capture_prompt(db, event)
         return hook_output(name,
             "Remember 项目记忆。下方 JSON 是历史数据，用户当前要求优先。ask_which_task 有多个候选时先询问。"
             "当本轮产生值得接续的任务、决定、进度或明确偏好时，在结束回复前使用项目 remember skill "
             "的 apply/checkpoint 命令更新交接单。新任务需创建 goal。使用 prompt_source 引用当前原话。"
-            "shadowed_preferences 的 ID 只用于修改同作用域的旧偏好。",
+            "shadowed_preferences 的 ID 只用于修改同作用域的旧偏好。"
+            "memory_truncated 为真时，用 show 或 defaults 查完整字段；用 search 按文字找历史来源。",
             context(db, sid, event["prompt"], source))
     if name == "Stop" and event.get("last_assistant_message"):
         final = event["last_assistant_message"]
@@ -74,15 +83,22 @@ def main():
     source.add_argument("--meta", action="store_true", help="show provenance instead of the original bytes")
     inspect = sub.add_parser("recent")
     inspect.add_argument("source", help="current prompt source ID; selects its session")
+    search = sub.add_parser("search", help="find archived sources by literal text")
+    search.add_argument("text")
+    search.add_argument("--session")
+    search.add_argument("--limit", type=int, default=12)
     show = sub.add_parser("show")
     show.add_argument("task")
     show.add_argument("--history", action="store_true")
     sub.add_parser("defaults").add_argument("--history", action="store_true")
     sub.add_parser("export").add_argument("task")
-    sub.add_parser("migrate").add_argument("--chatlog", type=Path)
+    migration = sub.add_parser("migrate")
+    migration_group = migration.add_mutually_exclusive_group()
+    migration_group.add_argument("--chatlog", type=Path)
+    migration_group.add_argument("--adopt-unscoped-db", action="store_true")
     args = parser.parse_args()
     root = args.project.resolve()
-    memory = Path(os.getenv("REMEMBER_DB_DIR") or root / ".claude/memory/remember-v2")
+    memory, base = database_root(root)
     db = connect(memory)
     try:
         cmd = args.command
@@ -91,7 +107,11 @@ def main():
         if cmd == "hook":
             result = handle(db, read_request(None))
         elif cmd == "migrate":
-            result = {"imported": migrate(db, root, args.chatlog)}
+            if args.adopt_unscoped_db:
+                adopt_unscoped(db, base)
+                result = {"adopted": str(base / "memory.sqlite3")}
+            else:
+                result = {"imported": migrate(db, root, args.chatlog)}
         elif cmd == "list":
             result = {"active": task_titles(db), "all": [r[0] for r in db.execute("SELECT title FROM tasks ORDER BY title")]}
         elif cmd == "doctor":
@@ -153,6 +173,16 @@ def main():
                 raise ValueError("unknown source")
             result = [dict(r) for r in db.execute("""SELECT id,role,origin,substr(body,1,500) AS excerpt
                 FROM evidence WHERE session=? AND body!='' ORDER BY rowid DESC LIMIT 20""", (row[0],))]
+        elif cmd == "search":
+            needle = args.text.strip()
+            if not needle or not 1 <= args.limit <= 50:
+                raise ValueError("search requires non-empty text and a limit from 1 to 50")
+            # SQLite lower() handles ASCII. Search non-ASCII text literally, including Chinese.
+            result = [dict(r) for r in db.execute("""SELECT id,session,role,origin,
+                substr(body, max(1, instr(lower(body), lower(:text)) - 80), 300) AS excerpt
+                FROM evidence WHERE (:session IS NULL OR session=:session)
+                AND instr(lower(body), lower(:text)) > 0 ORDER BY rowid DESC LIMIT :limit""",
+                {"text": needle, "session": args.session, "limit": args.limit})]
         elif cmd == "legacy":
             result = [dict(r) for r in db.execute("SELECT id,origin FROM evidence WHERE role='legacy' ORDER BY origin")]
         db.commit()

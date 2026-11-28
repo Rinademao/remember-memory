@@ -1,93 +1,91 @@
 # Remember
 
-**在 Claude Code 的新会话里接着做同一件事。** Remember 为每项任务保存一张交接单，记录目标、决定、进度和下一步。用户开口后，它按任务名和主题词找回相关内容。每个字段都能追到用户原话或助手留下的进度记录。
+**在新开的 Claude Code 会话里，接着做上次的任务。** Remember 为每项任务维护一张交接单，收录目标、进度、决定和下一步。你说「继续作品集」时，助手加载对应交接单。问「这是我说的，还是你推测的」时，可以沿来源 ID 找到原话或助手的进度记录。
 
-例如，周一你整理了两组作品集样例，周二切去修网站。周三说「继续作品集」，助手可以接着跑盲测。如果只说「继续」，而新会话里有两项活跃任务，助手会拿到两个任务名供你选择。
+## 一键安装
 
-## 安装
+在**你要使用 Remember 的项目目录**打开终端，运行这一条命令。
 
-需要 Claude Code、带 SQLite 的 Python 3.9+。Windows 的 hook 使用 Git Bash。运行时使用 Python 标准库。记忆数据库存放在本地，只有注入的上下文和模型按需读取的来源会进入 Claude Code 会话。
-
-```powershell
-git clone https://github.com/Rinademao/remember-memory.git
-py -3 .\remember-memory\install.py --dir "D:\你的项目"
+```sh
+npx --yes https://codeload.github.com/Rinademao/remember-memory/tar.gz/refs/tags/v2.1.0
 ```
 
-Windows 找不到 `py` 时可用 `python`。macOS/Linux 用 `python3 ./remember-memory/install.py --dir /path/to/project`。有 Node.js 的环境也可以从源码运行 `node bin/install.js -d <项目目录>`。安装后重开目标项目的 Claude Code 会话。
+安装器自动使用当前目录，写入 Claude Code 钩子与项目 Skill。完成后，**在这个目录打开一个新的 Claude Code 会话**。同一条命令也可用来升级。
 
-使用 PowerShell 安装入口时，运行 `.\remember-memory\install.ps1 -ProjectDir "D:\你的项目" -ApplySettings` 启用钩子。省略 `-ApplySettings` 会复制运行时并预览钩子配置。
+需要 Claude Code、Node.js 18+（含 npm）和带 SQLite 的 Python 3.9+。Windows 还需 Git Bash，安装器会依次尝试 `py -3` 和 `python`。`npx` 使用 GitHub 的固定版本包，安装用户无需登录 npm。
 
-安装器把四个钩子合并进项目的 `.claude/settings.local.json`，保留已有的其他钩子和权限配置。改写前的文件备份在 `.claude/remember/backups/`。使用 `--no-settings` 可以先复制运行时并查看钩子配置。移动项目或 Python 解释器后，重跑安装器更新路径。
+## 体验一次跨会话接续
 
-## 试一遍
+| 会话 | 你可以这样说 | 可观察的结果 |
+| --- | --- | --- |
+| 第一个 | 「建立『作品集』任务，默认材料用中文。样例已经整理好，下次先跑盲测。演示编号用 AZURE-4107。」 | 助手保存任务目标、进度、下一步和决定。 |
+| 第二个 | 「建立『网站』任务，下次先检查对比度。这条回复用英文。」 | 网站有独立交接单。英文仅对这一轮生效。 |
+| 第三个 | 「继续作品集，上次做到哪了？」 | 恢复作品集的进度与下一步。若只说「继续」且有多个候选，助手会请你选择任务。 |
+| 第四个 | 「作品集的演示编号改为 JADE-6824，旧编号作废。」 | 新编号用于之后的交接，旧编号留在变更历史里。 |
+| 第五个 | 「继续作品集。给我当前编号，顺便找出当时讨论盲测的原话。」 | 助手可以加载新编号，再按关键词查找历史证据。 |
 
-1. 在一个会话里说「建立任务『作品集』。两组样例已整理好，下次先跑盲测。以后这个项目的材料默认用中文」。
-2. 另开会话说「建立任务『网站』，下一步检查对比度。这次回复用英文」。
-3. 再开会话说「继续作品集，上次做到哪里了？」。助手收到作品集交接单和项目默认语言。你可以接着问「这条是我说的，还是你推测的？给我原话」。
-4. 试试「作品集改为先做用户访谈」。更正后的值会取代旧值，历史仍可查询。
+项目级偏好要明确说「整个项目以后默认用中文」。只想给一项任务设置偏好，可以说「这份作品集用中文」。这两种偏好可以同时存在，也可以随时更正。
 
-长期记忆的形成依赖当前 Claude 模型使用项目的 remember skill 和本地 CLI。Claude Code 请求工具权限时，可查看具体写入动作。没有完成提交的更新不会出现在下一份交接单中。
+## 会记什么
 
-## 记忆如何工作
-
-| 时机 | 系统行为 |
+| 内容 | 怎么用 |
 | --- | --- |
-| SessionStart | 补采已登记会话中断后写入的完整记录，只携带少量项目默认偏好。 |
-| UserPromptSubmit | 保存本轮原话作为证据。按名称和关键词匹配活跃任务，有唯一匹配时提供交接单，多项匹配时提供候选。 |
-| 任务执行期间 | 模型引用来源并提交更新。用户偏好和决定需要用户来源。助手可记录进度与下一步，推测单独标记为候选。 |
-| Stop / SessionEnd | 按每条会话日志的字节位置增量归档，保留 JSONL 原始记录及工具块。Stop 另存最终答复，覆盖答复尚未刷入日志的时序差异。 |
+| **任务交接单** | 每项任务有独立的目标、状态、进度、下一步和当前决定。助手能根据任务名称与关键词找回活跃任务。 |
+| **有作用域的偏好** | 本轮例外优先于任务偏好，任务偏好优先于项目默认。任务偏好有独立加载额度，较多的决定不会把它从交接单里挤掉。 |
+| **有出处的决定** | 用户可以检查原话、变更版本和生效范围。确认的决定和偏好使用引文里的文字。推断可先保存为候选，待用户明确确认后再生效。 |
+| **可查的原始记录** | 原始 JSONL 和工具结果增量保存在本地。即使一段对话没有被提炼，也可以按文字搜索，再打开对应来源。 |
 
-每条记忆带有作用域。项目默认、特定任务和本轮例外可以共用同一个字段键，例如 `preference.language`。更具体的作用域优先。本轮例外随下一条用户输入失效。候选记录只供检查，开场及自动任务恢复只使用当前确认值。
+模型调用 Remember Skill 提交目标、决定、偏好和进度。相应工具调用可能触发 Claude Code 的权限确认。写入失败时，这条变化不会进入未来的交接单。
 
-数据库使用 SQLite 事务和 WAL。修改已有字段时必须提交旧版本 ID，两个会话同时改同一个决定时，过期的更新会收到冲突提示。任务选择使用名称、英文词和中文相邻字匹配。用户完整提到「API 网关」时，优先匹配这项任务。单独提到「API」和「API 网关」时，两项都作为候选。插问未命中任务时，后续说「继续」还能接上同一会话里最近一次明确匹配的任务。主题换了说法时可以直接指定任务名。
+## 记忆怎么进入下一轮
 
-## 查看交接与出处
+1. **启动会话**时，Remember 检查已登记日志有没有新增记录，并提供少量项目默认偏好。
+2. **你发送消息**后，Remember 保存原话，按任务名称和关键词选择交接单。完整提到「API 网关」时，会优先匹配它。分别提到「API」和「API 网关」时，两项都会成为候选。
+3. **助手执行任务**时，可以记下进度和下一步。改写已有字段需要当前版本 ID；两个会话同时修改同一条决定时，过期的更新会收到冲突提示。
+4. **回复结束或退出会话**时，钩子按字节位置补采 JSONL。`Stop` 另存最终答复，覆盖答复尚未写入日志的情况。
 
-以下命令在**已安装的项目根目录**执行。macOS/Linux 将 `py -3` 换为 `python3`。
+每轮加载内容设有额度。超出额度时，钩子会标记内容已截断，完整交接单和偏好可以按需查询。关键词匹配适合有稳定标题的任务。换了一种说法而没有命中时，可以直接说任务名。
 
-```powershell
+## 查交接单和出处
+
+在已安装的项目目录运行下面的命令。Windows 找不到 `py` 时可换为 `python`。macOS 和 Linux 用 `python3`。
+
+```sh
 py -3 .claude/remember/runtime/remember.py list
 py -3 .claude/remember/runtime/remember.py show "作品集" --history
 py -3 .claude/remember/runtime/remember.py defaults --history
-py -3 .claude/remember/runtime/remember.py source <来源ID>
-py -3 .claude/remember/runtime/remember.py source <来源ID> --meta
+py -3 .claude/remember/runtime/remember.py search "盲测"
+py -3 .claude/remember/runtime/remember.py source SOURCE_ID
 py -3 .claude/remember/runtime/remember.py export "作品集"
 py -3 .claude/remember/runtime/remember.py doctor
 ```
 
-`export` 输出 Markdown。数据库默认位于 `.claude/memory/remember-v2/memory.sqlite3`，包含原话和工具记录，安装器为数据库目录添加 Git 忽略规则。项目内的“全局”偏好只对该项目生效。可用 `REMEMBER_DB_DIR` 指定其他数据库目录。撤销记忆会停止自动使用该值，原始证据与变更历史仍保存在本地。
+`search` 返回来源 ID、会话 ID、角色和摘录。可以加 `--session SESSION_ID` 限定会话，或用 `--limit` 调整返回条数。`source SOURCE_ID` 输出完整来源，加 `--meta` 查看元数据。`list` 的 `all` 包含已完成任务。`export` 输出可分享的 Markdown 交接单，请先核对其中的项目内容。
 
-## 从 v1 升级
+## 存储、迁移和备份
 
-在原项目重跑安装器即可。安装器识别 v1 的归档、加载与保存钩子，并用 v2 入口替换。旧版 `chatlog`、`_pending.md` 和 `atoms.md` 作为历史来源导入。旧文件保留原位；既有 `chatlogRoot`、`atomsFile` 与对应环境变量会用于定位来源。旧 Markdown 中的角色和作用域不完整，导入后可让助手回查，再按用户确认的范围写入任务或偏好。
+- **默认存储**位于 `.claude/memory/remember-v2/memory.sqlite3`。数据库记录原始对话、工具结果和记忆变更，安装器为该目录添加 Git 忽略规则。撤销偏好会停止将它作为当前值使用，原文与记录仍保留。本地数据库中的内容在注入上下文或由模型查询时会进入 Claude Code 会话。
+- **自定义存储**可在安装前设置 `REMEMBER_DB_DIR`。相对路径按项目根目录解释，安装会记住这个设置。多个项目可以指定同一个父目录，Remember 会为每个项目创建各自的数据库子目录。
+- **从 v1 升级**时，在原项目运行同一条安装命令。安装器会备份改写前的设置，将项目 `settings.json` 和 `settings.local.json` 中能识别的 v1 钩子替换为 v2 入口，并保留其他钩子。旧 `chatlog`、`_pending.md` 和 `atoms.md` 会导入为可回查的历史来源。
+- **从 v2.0 的自定义目录升级**时，旧目录根部的数据库会保留。确认旧库只属于当前项目后，在新库采集新会话之前运行 `py -3 .claude/remember/runtime/remember.py migrate --adopt-unscoped-db`。之前多个项目共用过旧库时，先用旧库查证哪些记录属于哪个项目。默认存储路径上的 v2.0 数据可直接继续使用。
 
-```powershell
-py -3 .claude/remember/runtime/remember.py legacy
-py -3 .claude/remember/runtime/remember.py migrate
-```
+高级安装选项仍可在源码中使用 `python install.py --help` 查看。PowerShell 的 `install.ps1` 默认预览，传 `-ApplySettings` 会启用钩子。移动项目或 Python 解释器后，可在目标目录重新运行安装命令更新钩子路径。
 
-迁移按路径和内容识别记录，同日新增归档也会导入。升级前已丢失的工具内容或 Markdown 正文无法从旧存档重建。
+## 验证与项目结构
 
-## 验证
-
-在源码仓库运行离线集成测试。它在临时项目中运行真实安装器和钩子脚本，覆盖多任务切换与歧义、本轮偏好、决定更正与撤销、原始字节保留、延迟写入、并发重放、事务回滚和 v1 升级。
+- `runtime/store.py` 负责 SQLite、来源证据和版本写入。
+- `runtime/recall.py` 负责任务匹配、偏好优先级和上下文额度。
+- `runtime/remember.py` 提供钩子入口和 CLI。
+- [Remember Skill](SKILL.md) 包含读写协议和完整命令，[Distill Skill](skills/distill/SKILL.md) 描述如何从历史来源补记忆。
 
 ```sh
 python -m unittest discover -s tests -v
 ```
 
-`tests/compare.py` 提供可选的真实 Claude Code 对照实验。Windows 上分别运行 `python tests/compare.py native`、`python tests/compare.py v1` 和 `python tests/compare.py v2`。每组在临时项目中使用同一组 6 次独立会话，验证任务接续、一次性语言例外和决定更正。脚本使用隔离的 Claude 配置目录，需要环境中可用的模型凭证；调用会产生模型用量。默认模型别名为 `haiku`，可通过 `--model` 和 `--cap` 设置模型及单次预算。
+集成测试在临时项目运行安装器和钩子，覆盖跨会话任务切换、临时偏好、版本冲突、日志晚写、历史搜索和项目隔离。
 
-### 一次实际跑测
+`tests/compare.py` 还提供 Windows 上的 Claude Code 对照实验。分别运行 `python tests/compare.py native`、`python tests/compare.py v1`、`python tests/compare.py v2`。脚本需要可用的模型凭证，执行时产生模型用量。
 
-2026-11-28 在 Windows、Claude Code 2.1.168、模型别名 `haiku` 下运行。每组有两项任务、六个独立会话。下表依据实际回答人工核对，脚本附带的关键词检查用于初筛。
+2026-11-28 的一次合成场景验证使用 Claude Code 2.1.168 和模型别名 `haiku`。Remember v2 与原生记忆都在新会话中读到了更正后的 `JADE-6824`，v1 在这次实验中返回了旧编号。三组都找回了「下一步跑盲测」。该结果来自一次合成实验。
 
-| 观察点 | 原生记忆 | Remember v1.1 | Remember v2 |
-| --- | --- | --- | --- |
-| 切回 Atlas 后说出下一步 | 跑盲测 | 跑盲测 | 跑盲测 |
-| Beacon 的临时英文回复结束后，再询问材料语言 | 中文，并提示可以另设 | 询问 Beacon 是否也默认中文 | 中文，说明项目默认与本轮例外 |
-| 更正演示编号后，在新会话只问有效编号 | JADE-6824 | AZURE-4107（旧值） | JADE-6824 |
-
-v1 首次运行在第三轮触及单次预算上限，上表使用同一预算下完整重跑的回答。“这个项目”可以指工作目录或作品集，语言一项记录回答差异。原生记忆在这组样例里也接对了任务和编号。这是一次合成场景验证，真实用户的返工轮数和长期效果仍需测量。
-
-[写入协议与字段示例](SKILL.md) · [MIT 许可证](LICENSE)
+[MIT 许可证](LICENSE)

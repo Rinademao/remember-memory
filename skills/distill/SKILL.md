@@ -7,7 +7,7 @@ description: 从 Remember 已采集的会话中整理有出处的任务交接与
 
 使用本项目的 remember skill 中的 CLI 命令和写入协议。
 
-1. 用 `recent <prompt_source>` 列出当前会话的证据，再用 `source <id>` 核对要引用的完整原话。整理旧档时用 `legacy` 查来源。新增旧档可用 `migrate` 导入。
+1. 用 `recent <prompt_source>` 列出当前会话证据，或用 `search "关键词"` 跨会话查找。用 `source <id>` 核对完整原话。整理旧档时用 `legacy` 查来源。新增旧档可用 `migrate` 导入。
 2. 按任务归类。先用 `list` 找已有任务，接着用 `show "任务名"` 和 `defaults` 查当前值。把目标、决定、进度和下一步归到对应任务。沿用主题键与旧版本 ID 更正同一项。
 3. 对有逐字引用的明确用户决定或偏好用 `apply` 确认，选择符合原话的作用域。助手推测有可引用来源时用 `propose`。旧 Markdown 中发言者或作用域不明确时，把内容列作待确认。用户确认后，用新的用户原话作为来源。助手实际完成的进度可用 `checkpoint`，引用当前 prompt。
 4. 用 `show` 或 `defaults` 核对已保存的值。按任务简短汇报已保存的变化、仍待确认的内容和适用范围。用户需要核对时给出引用。遇到写入失败时明确指出仍未保存的条目。

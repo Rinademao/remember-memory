@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import uuid
 from pathlib import Path
 
 
@@ -14,9 +15,22 @@ def fingerprint(*parts):
     return h.hexdigest()[:32]
 
 
+def database_root(project, custom=None):
+    if custom is None:
+        custom = os.getenv("REMEMBER_DB_DIR")
+        manifest = project / ".claude/remember/installed.json"
+        if not custom and manifest.is_file():
+            custom = json.loads(manifest.read_text("utf-8-sig")).get("database_root")
+    if not custom:
+        return project / ".claude/memory/remember-v2", None
+    base = (project / Path(custom).expanduser()).resolve()
+    project_key = fingerprint(os.path.normcase(str(project.resolve())))
+    return base / project_key, base
+
+
 def connect(root):
     root.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(root / "memory.sqlite3", timeout=15)
+    db = sqlite3.connect(root / "memory.sqlite3", timeout=15, uri=True)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA foreign_keys=ON")
@@ -40,6 +54,23 @@ def connect(root):
     CREATE INDEX IF NOT EXISTS by_source_session ON evidence(session,origin);
     """)
     return db
+
+
+def adopt_unscoped(db, base):
+    if base is None or not (base / "memory.sqlite3").is_file():
+        raise ValueError("no old unscoped database in the configured custom directory")
+    if db.execute("SELECT 1 FROM evidence WHERE role!='legacy' LIMIT 1").fetchone():
+        raise ValueError("adopt before recording new v2 memory in this project")
+    db.execute("ATTACH DATABASE ? AS old_memory", ((base / "memory.sqlite3").as_uri() + "?mode=ro",))
+    tables = ("evidence", "streams", "locations", "sessions", "tasks", "entries")
+    existing = {r[0] for r in db.execute("SELECT name FROM old_memory.sqlite_master WHERE type='table'")}
+    if not {"evidence", "entries"}.issubset(existing):
+        raise ValueError("old database is not a Remember database")
+    db.execute("PRAGMA defer_foreign_keys=ON")
+    for table in tables:
+        if table in existing:
+            conflict = "OR IGNORE " if table == "evidence" else ""
+            db.execute(f"INSERT {conflict}INTO main.{table} SELECT * FROM old_memory.{table} ORDER BY rowid")
 
 
 def evidence(db, ident, session, role, origin, raw, body):
@@ -102,8 +133,10 @@ def get_session(db, session):
 
 def capture_prompt(db, event):
     session, prompt = event["session_id"], event["prompt"]
-    offsets = list(map(tuple, db.execute("SELECT path,pos FROM streams WHERE session=? ORDER BY path", (session,))))
-    ident = fingerprint("prompt", session, json.dumps(offsets), event.get("prompt_id", ""), prompt)
+    if not isinstance(prompt, str):
+        raise ValueError("prompt must be a string")
+    event_id = event.get("prompt_id") or uuid.uuid4().hex
+    ident = fingerprint("prompt", session, event_id, prompt)
     evidence(db, ident, session, "user", "prompt", prompt.encode(), prompt)
     db.execute("""INSERT INTO sessions(session,prompt) VALUES(?,?)
                   ON CONFLICT(session) DO UPDATE SET prompt=excluded.prompt""", (session, ident))
@@ -149,6 +182,13 @@ def apply_entry(db, obj):
             raise ValueError("turn scope requires this session's current prompt")
         owner = source
     value = "" if mode == "retract" else clean(obj, "value", 1200)
+    user_owned = field.startswith(("preference.", "decision."))
+    if mode == "confirm" and user_owned and value not in quote:
+        raise ValueError("confirmed decisions and preferences must use words from the cited quote; use propose for an inference")
+    if mode == "retract" and user_owned:
+        current_prompt = get_session(db, src["session"])
+        if src["origin"] != "prompt" or not current_prompt or current_prompt["prompt"] != source:
+            raise ValueError("retraction requires the current user prompt as evidence")
     if field == "status" and mode != "retract" and value not in ("active", "done"):
         raise ValueError("status must be active or done")
     previous = obj.get("previous")

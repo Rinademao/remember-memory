@@ -1,6 +1,6 @@
 {
   "name": "remember-memory",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Source-backed task handoffs and scoped memory for Claude Code",
   "license": "MIT",
   "bin": {"remember-memory": "bin/install.js"},
