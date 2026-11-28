@@ -115,7 +115,9 @@ def main():
             field = obj["field"]
             if field not in ("progress", "next"):
                 raise ValueError("checkpoint only records assistant progress or next step")
-            body = obj["value"]
+            body = obj.get("value")
+            if not isinstance(body, str):
+                raise ValueError("checkpoint value must be a string")
             ident = fingerprint("handoff", prompt_source, field, body)
             evidence(db, ident, row[0], "handoff", "handoff", body.encode(), body)
             result = {"entry": apply_entry(db, {**obj, "source": ident, "quote": body[:800],

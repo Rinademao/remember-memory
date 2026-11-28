@@ -18,22 +18,45 @@ def terms(text):
     return words
 
 
+def exact_titles(titles, prompt, text):
+    folded = unicodedata.normalize("NFKC", prompt).casefold()
+    offsets = [i for i, char in enumerate(folded) if char.isalnum()]
+    short_words = {match.span() for match in re.finditer(r"(?<![a-z0-9])[a-z0-9]{1,3}(?![a-z0-9])", folded)}
+    mentions = []
+    for title in titles:
+        key = normalize(title)
+        if not key:
+            continue
+        for match in re.finditer(re.escape(key), text):
+            start, end = match.span()
+            if key.isascii() and len(key) <= 3 and (offsets[start], offsets[end - 1] + 1) not in short_words:
+                continue
+            mentions.append((start, end, title))
+
+    # A longer title masks only the mentions it encloses. Separate mentions still count.
+    matched = set()
+    outer = (-1, -1)
+    for start, end, title in sorted(mentions, key=lambda m: (m[0], -m[1])):
+        if end <= outer[1] and (start, end) != outer:
+            continue
+        matched.add(title)
+        outer = (start, end)
+    return [title for title in titles if title in matched]
+
+
 def route(db, session, prompt):
     titles = task_titles(db)
     text = normalize(prompt)
+    exact = exact_titles(titles, prompt, text)
+    if exact:
+        return exact
     tokens = terms(prompt)
-    exact = []
     keywords = []
     for title in titles:
-        key = normalize(title)
         title_terms = terms(title)
-        if key and key in text and (not key.isascii() or len(key) > 3 or key in tokens):
-            exact.append(title)
         overlap = len(title_terms & tokens)
         if overlap and overlap >= min(2, len(title_terms)) and overlap * 2 >= len(title_terms):
             keywords.append(title)
-    if exact:
-        return exact
     if keywords:
         return keywords
     prior = get_session(db, session)
@@ -45,7 +68,8 @@ def route(db, session, prompt):
     if new_topic:
         return []
     if bound in titles and (bare_continuation or re.search(
-            r"^(这次|这里|这个|上面|改成|改为|把它|下一步|刚才|那就|this time|instead|change it)", prompt, re.I)):
+            r"^(这次|这里|这个|上面|改成|改为|改回|换成|把它|下一步|刚才|那就|this time|instead|change it)",
+            prompt.lstrip(), re.I)):
         return [bound]
     if bare_continuation:
         return titles

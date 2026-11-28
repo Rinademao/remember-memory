@@ -155,6 +155,43 @@ class Pipeline(unittest.TestCase):
         self.apply(reopen["prompt_source"], "status", "active", task=task, previous=done)
         self.assertEqual(self.prompt("继续", "fresh")["matched_task"], task)
 
+    def test_nested_task_titles_keep_independent_mentions(self):
+        titles = ["API", "API 网关", "作品集", "作品集 v2"]
+        src = self.prompt("建立 API、API 网关、作品集和作品集 v2")["prompt_source"]
+        for title in titles:
+            self.apply(src, "goal", title, task=title)
+        for message, title in [
+            ("继续 API 网关，顺便解释 capital", "API 网关"),
+            ("继续 API", "API"),
+            ("继续作品集 v2", "作品集 v2"),
+        ]:
+            with self.subTest(message=message):
+                self.assertEqual(self.prompt(message, "fresh")["matched_task"], title)
+        for message, tasks in [
+            ("API 和 API 网关", ["API", "API 网关"]),
+            ("作品集 v2 和作品集", ["作品集", "作品集 v2"]),
+            ("API 网关或作品集 v2", ["API 网关", "作品集 v2"]),
+        ]:
+            with self.subTest(message=message):
+                self.assertCountEqual(self.prompt(message, "fresh")["ask_which_task"], tasks)
+        for prompt in ("改回上一版", "  换成原先的版本"):
+            self.assertEqual(self.prompt(prompt, "fresh")["matched_task"], "作品集 v2")
+
+    def test_checkpoint_rejects_non_string_values(self):
+        source = self.prompt("继续作品集")["prompt_source"]
+        before = self.cmd("doctor")["sources"]
+        for value in (123, None):
+            with self.subTest(value=value):
+                result = subprocess.run(
+                    [sys.executable, self.cli, "checkpoint"], cwd=self.root, env=self.env,
+                    input=json.dumps({"prompt": source, "task": "作品集", "field": "progress", "value": value}),
+                    capture_output=True, text=True, encoding="utf8", timeout=45,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr.strip(), "Remember: checkpoint value must be a string")
+        self.assertEqual(self.cmd("doctor")["sources"], before)
+        self.assertEqual(self.cmd("list")["all"], [])
+
     def test_capture_bytes_partial_line_restart_and_concurrency(self):
         row = {"uuid": "m1", "message": {"role": "assistant", "content": [
             {"type": "text", "text": "---\n**User** literal"}, {"type": "tool_use", "input": {"x": 1}}]}}
