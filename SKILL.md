@@ -1,6 +1,6 @@
 ---
 name: remember
-description: 在当前 Claude Code 项目中创建、接续、更新和核查任务交接单，保存用户明确的决定及有作用域的偏好。用户要求继续、记住、更正、查看依据或本轮产生重要交接信息时使用。
+description: 在当前 Claude Code 项目中回忆有出处的共同经历、维护称呼和有作用域的偏好，也可创建、接续和核查任务交接单。
 ---
 
 # Remember
@@ -8,6 +8,10 @@ description: 在当前 Claude Code 项目中创建、接续、更新和核查任
 在项目根目录运行 CLI。Windows 用 `py -3`，找不到 `py` 时用 `python`。macOS/Linux 用 `python3`。项目根目录可从本 skill 文件向上三级取得。输入用标准 JSON 编码，Bash 可用带引号的 heredoc，其他 shell 可用 `--file` 传入 UTF-8 JSON 文件。
 
 ## 每轮怎么处理
+
+伴侣聊天不必创建任务。先看钩子中已经记录的称呼和临时边界，直接自然回应。称呼统一使用 preference.address_name；只有明确要求长期使用才落项目默认。today_preferences 仅限今天，turn_preferences 仅限本轮。当天的情绪和一次互动可以作为一次经历，不能自行升级成长期偏好或双方的关系定义。
+
+用户主动问起往事时，按 episode_quotes 的 role、原话及 source 回答。用户说「想去」、助手说「可以去」都不能说明已经去过。没有足够线索时可用 search 查询有辨识度的词，或问一个短问题；当前用户的纠正优先于旧记录。原始工具输出的 role 为 tool，仅用来说明执行结果。
 
 1. 从 UserPromptSubmit 上下文取 `prompt_source`、`matched_task`、交接字段及其当前版本 ID。恢复任务时从 progress 和 next 接手。出现多个候选就让用户选任务名。精确指定任务时可以用 `list` 和 `show "任务名"`。同一任务始终使用同一个简短标题，包括用户常用的项目或主题词。
 2. 产生值得跨会话接续的新任务时，根据用户明确的任务请求写一条 goal。用户明确决策或更正时，在完成本轮前用 apply 写入。纯寒暄、一次性问答可以跳过。对助手自己的推断使用 propose，只有用户明确确认后才使用 confirm。

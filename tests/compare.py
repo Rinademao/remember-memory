@@ -40,7 +40,7 @@ def run(arm, model, cap):
             if arm == "v1":
                 archive = base / "v1.zip"
                 subprocess.run(["git", "-C", str(ROOT), "archive", "--format=zip", "-o", str(archive),
-                                "93548c447cf4df6176599aea3cfb14c797e1d2f1"], check=True)
+                                "d5fbbcc98bcf796d2bb8d07660553509b1cfc546"], check=True)
                 with zipfile.ZipFile(archive) as src:
                     src.extractall(base / "v1")
                 setup = ["node", str(base / "v1/bin/install.js")]

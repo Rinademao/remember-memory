@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import uuid
 from pathlib import Path
@@ -79,6 +80,60 @@ def evidence(db, ident, session, role, origin, raw, body):
     return ident
 
 
+def tool_output_text(content):
+    """Claude transcripts wrap tool results in user-role records; ignore binary blocks."""
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "tool_result":
+            continue
+        value = block.get("content")
+        if isinstance(value, str):
+            parts.append(value)
+        elif isinstance(value, list):
+            parts.extend(b["text"] for b in value if isinstance(b, dict)
+                         and b.get("type") == "text" and isinstance(b.get("text"), str))
+    return "\n".join(parts)
+
+
+def index_tool_output(db, ident, session, raw, parent_body, tool_text, meta=False):
+    role = "context" if meta else "tool"
+    if not parent_body:
+        db.execute("UPDATE evidence SET body=?, role=? WHERE id=?", (tool_text, role, ident))
+        return
+    # Mixed records keep their user text separate. Both IDs trace to the original JSONL line.
+    part = fingerprint("tool-result", ident)
+    evidence(db, part, session, role, "tool-result", raw, tool_text)
+    db.execute("""INSERT OR IGNORE INTO locations SELECT ?,path,byte_offset
+                  FROM locations WHERE source=?""", (part, ident))
+
+
+def backfill_tool_outputs(db):
+    """Index old transcripts on first search; an adoption can add old rows later."""
+    db.execute("CREATE TABLE IF NOT EXISTS tool_index (singleton INTEGER PRIMARY KEY, highwater INTEGER)")
+    since = db.execute("SELECT COALESCE(MAX(highwater),0) FROM tool_index").fetchone()[0]
+    end = db.execute("SELECT COALESCE(MAX(rowid),0) FROM evidence").fetchone()[0]
+    if since >= end:
+        return
+    for row in db.execute("""SELECT * FROM evidence WHERE rowid>? AND rowid<=? AND origin='jsonl'
+                           AND role!='tool' AND instr(raw,cast('"tool_result"' AS BLOB))>0""", (since,end)):
+        try:
+            obj = json.loads(row["raw"])
+        except (ValueError, UnicodeError):
+            continue
+        msg = obj.get("message") if isinstance(obj, dict) else None
+        if isinstance(msg, dict):
+            content = msg.get("content")
+            tool_text = tool_output_text(content)
+            if tool_text:
+                parent_body = "\n".join(b["text"] for b in content if isinstance(b, dict)
+                                        and b.get("type") == "text" and isinstance(b.get("text"), str))
+                index_tool_output(db, row["id"], row["session"], row["raw"], parent_body, tool_text,
+                                  bool(obj.get("isMeta") or obj.get("isSidechain")))
+    db.execute("INSERT OR REPLACE INTO tool_index VALUES(1,?)", (end,))
+
+
 def sync(db, session, path, closed=False):
     """Advance only across complete records. Preserve original bytes, including invalid full lines."""
     if not path or not Path(path).is_file():
@@ -111,6 +166,7 @@ def sync(db, session, path, closed=False):
             msg = obj.get("message")
             msg = msg if isinstance(msg, dict) else {}
             content = msg.get("content", "")
+            tool_text = tool_output_text(content)
             if isinstance(content, list):
                 content = "\n".join(b["text"] for b in content if isinstance(b, dict)
                                     and isinstance(b.get("text"), str) and b.get("type") == "text")
@@ -120,6 +176,8 @@ def sync(db, session, path, closed=False):
             ident = fingerprint("jsonl", session, path, pos, raw)
             evidence(db, ident, session, role, "jsonl", raw, content if isinstance(content, str) else "")
             db.execute("INSERT OR IGNORE INTO locations VALUES(?,?,?)", (ident, path, pos))
+            if tool_text:
+                index_tool_output(db, ident, session, raw, content, tool_text, role == "context")
             pos += len(raw)
         end_anchor = anchor(pos)
         unfinished = os.fstat(src.fileno()).st_size > pos
@@ -148,6 +206,35 @@ def clean(obj, key, maximum):
     if not isinstance(item, str) or not item.strip() or len(item) > maximum:
         raise ValueError(f"{key} must contain 1–{maximum} characters")
     return item.strip()
+
+
+TURN_ONLY = re.compile(
+    r"(?:仅限|只限|就|仅|只)?(?:这一次|这次|这条(?:回复|消息|回答)|这轮|本次|本条(?:回复|消息)|本轮|今天|今晚|暂时|眼下)"
+    r"|\b(?:this (?:one|time|reply|message|turn)|just for (?:today|now)|today|tonight)\b", re.I)
+DURABLE = re.compile(r"从今(?:天|晚)?(?:起|开始)|今天(?:起|开始)|(?:以后|今后|往后|从此)|\b(?:from now on|going forward)\b", re.I)
+CLAUSE = re.compile(r"[^，,。；;！？!?\n]+")
+
+
+def temporary_preference(source_body, quote, value):
+    """Check the surrounding clause so quoting only the value cannot discard its time limit."""
+    start = 0
+    while True:
+        at = source_body.find(quote, start)
+        if at < 0:
+            return False
+        for match in CLAUSE.finditer(source_body):
+            if match.end() <= at or match.start() >= at + len(quote):
+                continue
+            clause = match.group()
+            # A standalone time prefix can be set off by a comma ("只限今天，不聊工作").
+            prefix = source_body[:match.start()].rstrip()
+            if prefix.endswith(("，", ",")):
+                prior = list(CLAUSE.finditer(prefix))
+                if prior and TURN_ONLY.fullmatch(prior[-1].group().strip()):
+                    clause = prior[-1].group() + clause
+            if value in clause and TURN_ONLY.search(clause) and not DURABLE.search(clause):
+                return True
+        start = at + len(quote)
 
 
 def apply_entry(db, obj):
@@ -185,6 +272,9 @@ def apply_entry(db, obj):
     user_owned = field.startswith(("preference.", "decision."))
     if mode == "confirm" and user_owned and value not in quote:
         raise ValueError("confirmed decisions and preferences must use words from the cited quote; use propose for an inference")
+    if mode == "confirm" and scope != "turn" and field.startswith("preference.") and temporary_preference(
+            src["body"], quote, value):
+        raise ValueError("this preference is limited to the current context; use turn scope")
     if mode == "retract" and user_owned:
         current_prompt = get_session(db, src["session"])
         if src["origin"] != "prompt" or not current_prompt or current_prompt["prompt"] != source:

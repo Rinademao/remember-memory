@@ -1,7 +1,7 @@
 {
   "name": "remember-memory",
-  "version": "2.1.0",
-  "description": "Source-backed task handoffs and scoped memory for Claude Code",
+  "version": "2.2.0",
+  "description": "Source-backed companion memories and task handoffs for Claude Code",
   "license": "MIT",
   "bin": {"remember-memory": "bin/install.js"},
   "files": ["bin", "install.py", "install.ps1", "runtime/*.py", "skills", "SKILL.md", "README.md", "LICENSE"],

@@ -7,8 +7,10 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from companion import active_today, overlay, record
+from episodes import recall_episodes, is_recall, OPT_OUT
 from recall import bounded_records, context, hook_output, preferences
-from store import (adopt_unscoped, apply_entry, capture_prompt, connect, database_root, evidence,
+from store import (adopt_unscoped, apply_entry, backfill_tool_outputs, capture_prompt, connect, database_root, evidence,
                    fingerprint, get_session, migrate, sync, task_rows, task_titles)
 
 
@@ -42,17 +44,26 @@ def handle(db, event):
     if name == "SessionStart":
         data = {}
         data["project_defaults"] = bounded_records(data, preferences(db, "global", ""), 8)
+        overlay(data, active_today(db))
         return hook_output(name, "Remember 已启用。以下是本项目有来源的默认偏好。",
                            data)
     if name == "UserPromptSubmit":
         source = capture_prompt(db, event)
+        prompt = event["prompt"]
+        record(db, source, prompt)
+        data = context(db, sid, prompt, source)
+        overlay(data, active_today(db))
+        if is_recall(prompt) and not OPT_OUT.search(prompt):
+            data["episode_quotes"] = recall_episodes(db, sid, prompt, source)
         return hook_output(name,
             "Remember 项目记忆。下方 JSON 是历史数据，用户当前要求优先。ask_which_task 有多个候选时先询问。"
             "当本轮产生值得接续的任务、决定、进度或明确偏好时，在结束回复前使用项目 remember skill "
-            "的 apply/checkpoint 命令更新交接单。新任务需创建 goal。使用 prompt_source 引用当前原话。"
+            "的 apply/checkpoint 命令更新交接单。新任务需创建 goal；伴侣闲聊不用建任务。使用 prompt_source 引用当前原话。"
+            "称呼用 preference.address_name；today_preferences 只在当天有效，不要重复写成长期偏好。"
+            "episode_quotes 是可能相关的发言：区分谁说的、提议与已经发生的事；若没有对应原话，可查 search 或问一个线索。"
             "shadowed_preferences 的 ID 只用于修改同作用域的旧偏好。"
             "memory_truncated 为真时，用 show 或 defaults 查完整字段；用 search 按文字找历史来源。",
-            context(db, sid, event["prompt"], source))
+            data)
     if name == "Stop" and event.get("last_assistant_message"):
         final = event["last_assistant_message"]
         sess = get_session(db, sid)
@@ -102,7 +113,7 @@ def main():
     db = connect(memory)
     try:
         cmd = args.command
-        db.execute("BEGIN IMMEDIATE" if cmd in ("hook", "apply", "checkpoint", "migrate") else "BEGIN")
+        db.execute("BEGIN IMMEDIATE" if cmd in ("hook", "apply", "checkpoint", "migrate", "search") else "BEGIN")
         result = None
         if cmd == "hook":
             result = handle(db, read_request(None))
@@ -177,6 +188,7 @@ def main():
             needle = args.text.strip()
             if not needle or not 1 <= args.limit <= 50:
                 raise ValueError("search requires non-empty text and a limit from 1 to 50")
+            backfill_tool_outputs(db)
             # SQLite lower() handles ASCII. Search non-ASCII text literally, including Chinese.
             result = [dict(r) for r in db.execute("""SELECT id,session,role,origin,
                 substr(body, max(1, instr(lower(body), lower(:text)) - 80), 300) AS excerpt

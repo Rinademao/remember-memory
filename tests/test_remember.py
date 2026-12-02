@@ -67,6 +67,18 @@ class Pipeline(unittest.TestCase):
         obj = dict(source=source, field=field, value=value, scope=scope, task=task, quote=value, **extra)
         return self.cmd("apply", data=obj)["entries"][0]
 
+    def test_installed_companion_hooks_across_sessions(self):
+        self.prompt("以后叫我「阿栗」。")
+        first = self.prompt("周六一起去小满书店喝茶吧。")["prompt_source"]
+        self.hook("Stop", last_assistant_message="好，周六一起去小满书店。")
+        self.prompt("今天不想聊工作。")
+        start = self.hook("SessionStart", "fresh")
+        self.assertEqual(start["today_preferences"][0]["value"], "工作")
+        self.assertEqual(start["project_defaults"][0]["value"], "阿栗")
+        quotes = self.prompt("上次我们说要去的那家店叫什么？", "fresh")["episode_quotes"]
+        self.assertEqual([(r["source"], r["role"]) for r in quotes], [(first, "user")])
+        self.assertFalse(self.cmd("list")["active"])
+
     def test_task_switch_clarification_and_checkpoint(self):
         for name in ("作品集", "网站"):
             src = self.prompt("继续制作" + name)["prompt_source"]
